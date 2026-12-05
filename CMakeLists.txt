@@ -103,6 +103,41 @@ if(ESR_BUILD_DESKTOP OR NOT DEFINED ENV{IDF_PATH})
     add_test(NAME test_esr_interp COMMAND test_esr_interp)
 
     # -------------------------------------------------------------
+    # Public C API (REQ-8): static library + pure C consumers
+    # -------------------------------------------------------------
+    # libesr.a is what other (C or C++) teams link against; the only header
+    # they need is include/esr/esr.h. Built without exceptions / RTTI so the
+    # objects carry no C++ runtime dependency.
+    add_library(esr STATIC ${CORE_SOURCES})
+    target_include_directories(esr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(esr PRIVATE -Wall -Wextra -O2 -fno-exceptions -fno-rtti)
+    target_link_libraries(esr PUBLIC m)
+
+    # Written in C99 and linked with the C linker (no libstdc++): building
+    # this target proves esr.h is valid C and the library has a clean C ABI.
+    add_executable(test_esr_api ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_esr_api.c)
+    set_target_properties(test_esr_api PROPERTIES
+        C_STANDARD 99 C_EXTENSIONS OFF LINKER_LANGUAGE C)
+    target_compile_options(test_esr_api PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    target_link_libraries(test_esr_api PRIVATE esr)
+    add_test(NAME test_esr_api COMMAND test_esr_api)
+
+    # CMake silently appends -lstdc++ when linking a C++ static library, so
+    # also link by hand with the bare C compiler and no C++ runtime at all.
+    add_test(NAME test_esr_api_pure_c_link
+        COMMAND ${CMAKE_C_COMPILER} -std=c99 -Wl,--no-as-needed
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_esr_api.c
+                $<TARGET_FILE:esr> -lm
+                -o ${CMAKE_CURRENT_BINARY_DIR}/test_esr_api_pure_c)
+
+    add_executable(esr_c_api_example ${CMAKE_CURRENT_SOURCE_DIR}/examples/04_c_api/main.c)
+    set_target_properties(esr_c_api_example PROPERTIES
+        C_STANDARD 99 C_EXTENSIONS OFF LINKER_LANGUAGE C)
+    target_compile_options(esr_c_api_example PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    target_link_libraries(esr_c_api_example PRIVATE esr)
+
+    # -------------------------------------------------------------
     # Benchmarks (not part of ctest: timings are machine dependent)
     # -------------------------------------------------------------
     add_executable(bench_esr_raster
