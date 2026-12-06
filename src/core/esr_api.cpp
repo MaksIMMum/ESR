@@ -1,0 +1,403 @@
+/**
+ * esr_api.cpp - C API (esr.h) on top of the C++ core.
+ *
+ * ABI rules for this file (keep the C API free of C++ runtime dependencies):
+ *   - No exceptions, RTTI, operator new/delete, iostreams or std:: containers.
+ *   - The global context must be constant-initialized (no dynamic init / guards).
+ *   - Public enums are translated with explicit switches, never by casting, so
+ *     the C and C++ enum values may evolve independently.
+ *   - C shader structs are copied field by field into the C++ structs instead of
+ *     relying on identical memory layout.
+ */
+#include "esr/esr.h"
+
+#include <string.h>
+
+#include "esr/esr_depth.hpp"
+#include "esr/esr_math.h"
+#include "esr/esr_pipeline.hpp"
+#include "esr/esr_raster.hpp"
+#include "esr/esr_shader.hpp"
+
+static_assert(ESR_MAX_VARYING_COUNT == esr::ESR_MAX_VARYINGS,
+              "esr.h ESR_MAX_VARYING_COUNT must match the core limit");
+
+namespace {
+
+struct Context {
+    bool initialized = false;
+    esr_result_t error = ESR_OK;
+
+    esr::Framebuffer fb;
+    esr::DepthBuffer db;
+    esr::Viewport viewport;
+    esr::PipelineState state;
+    bool depth_test = false;
+
+    esr_vertex_shader_fn vertex_shader = nullptr; // user (C) vertex shader
+    esr_pixel_shader_fn pixel_shader = nullptr;
+    const void* uniforms = nullptr;
+    esr::Mat4 mvp = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+
+    const uint8_t* vertices = nullptr;
+    uint32_t vertex_count = 0;
+    uint32_t stride = 0;
+};
+
+Context g_ctx; // constant-initialized: no static-init guard, no heap
+
+void set_error(esr_result_t err) {
+    if (g_ctx.error == ESR_OK) { // keep the oldest unread error (glGetError semantics)
+        g_ctx.error = err;
+    }
+}
+
+bool require_context() {
+    if (!g_ctx.initialized) {
+        // Recorded even without a context so misuse is still observable.
+        set_error(ESR_ERROR_NOT_INITIALIZED);
+        return false;
+    }
+    return true;
+}
+
+/* ---- enum translation ------------------------------------------------ */
+
+bool to_cull(esr_cull_mode_t m, esr::CullMode& out) {
+    switch (m) {
+        case ESR_CULL_NONE:  out = esr::CullMode::None;  return true;
+        case ESR_CULL_BACK:  out = esr::CullMode::Back;  return true;
+        case ESR_CULL_FRONT: out = esr::CullMode::Front; return true;
+        case ESR_CULL_CW:    out = esr::CullMode::CW;    return true;
+        case ESR_CULL_CCW:   out = esr::CullMode::CCW;   return true;
+    }
+    return false;
+}
+
+bool to_front_face(esr_front_face_t f, esr::WindingOrder& out) {
+    switch (f) {
+        case ESR_FRONT_FACE_CCW: out = esr::WindingOrder::CCW; return true;
+        case ESR_FRONT_FACE_CW:  out = esr::WindingOrder::CW;  return true;
+    }
+    return false;
+}
+
+bool to_polygon(esr_polygon_mode_t m, esr::PolygonMode& out) {
+    switch (m) {
+        case ESR_POLYGON_FILL:      out = esr::PolygonMode::Fill;      return true;
+        case ESR_POLYGON_WIREFRAME: out = esr::PolygonMode::Wireframe; return true;
+    }
+    return false;
+}
+
+bool to_interp(esr_interp_mode_t m, esr::InterpMode& out) {
+    switch (m) {
+        case ESR_INTERP_FLAT:         out = esr::InterpMode::Flat;        return true;
+        case ESR_INTERP_SCREEN_SPACE: out = esr::InterpMode::ScreenSpace; return true;
+        case ESR_INTERP_PERSPECTIVE:  out = esr::InterpMode::Perspective; return true;
+    }
+    return false;
+}
+
+bool to_depth_func(esr_depth_func_t f, esr::DepthFunc& out) {
+    switch (f) {
+        case ESR_DEPTH_NEVER:    out = esr::DepthFunc::Never;    return true;
+        case ESR_DEPTH_LESS:     out = esr::DepthFunc::Less;     return true;
+        case ESR_DEPTH_LEQUAL:   out = esr::DepthFunc::LEqual;   return true;
+        case ESR_DEPTH_GREATER:  out = esr::DepthFunc::Greater;  return true;
+        case ESR_DEPTH_GEQUAL:   out = esr::DepthFunc::GEqual;   return true;
+        case ESR_DEPTH_EQUAL:    out = esr::DepthFunc::Equal;    return true;
+        case ESR_DEPTH_NOTEQUAL: out = esr::DepthFunc::NotEqual; return true;
+        case ESR_DEPTH_ALWAYS:   out = esr::DepthFunc::Always;   return true;
+    }
+    return false;
+}
+
+/* ---- type conversion ------------------------------------------------- */
+
+inline esr::Mat4 to_core(const esr_mat4_t& m) {
+    esr::Mat4 r;
+    memcpy(r.m, m.m, sizeof(r.m));
+    return r;
+}
+
+inline esr_mat4_t to_c(const esr::Mat4& m) {
+    esr_mat4_t r;
+    memcpy(r.m, m.m, sizeof(r.m));
+    return r;
+}
+
+inline esr::Vec3 to_core(esr_vec3_t v) { return esr::Vec3{v.x, v.y, v.z}; }
+
+/**
+ * Adapter between the C vertex shader signature (esr_vertex_out_t) and the
+ * core one (esr::VertexOut). Runs once per vertex, so the copy is negligible.
+ */
+void vertex_shader_trampoline(const void* in, esr::VertexOut* out, const void* uniforms) {
+    esr_vertex_out_t c;
+    memset(&c, 0, sizeof(c));
+    g_ctx.vertex_shader(in, &c, uniforms);
+
+    out->clip_pos = esr::Vec4{c.clip_pos.x, c.clip_pos.y, c.clip_pos.z, c.clip_pos.w};
+    const uint8_t n = c.varying_count > ESR_MAX_VARYING_COUNT ? ESR_MAX_VARYING_COUNT : c.varying_count;
+    for (uint8_t i = 0; i < n; ++i) {
+        out->varyings.data[i] = c.varyings[i];
+    }
+    out->varyings.count = n;
+}
+
+inline esr::Vertex3D load_builtin_vertex(uint32_t index) {
+    esr_vertex_t v; // memcpy: the user buffer + stride may be unaligned
+    memcpy(&v, g_ctx.vertices + static_cast<size_t>(index) * g_ctx.stride, sizeof(v));
+    return esr::Vertex3D{to_core(v.position), to_core(v.color)};
+}
+
+} // namespace
+
+extern "C" {
+
+/* ------------------------------------------------------------------ */
+/* Context lifecycle                                                    */
+/* ------------------------------------------------------------------ */
+
+esr_result_t esr_init(const esr_config_t* config) {
+    if (!config || !config->color_buffer || config->width <= 0 || config->height <= 0) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return ESR_ERROR_INVALID_ARGUMENT;
+    }
+
+    g_ctx = Context{};
+    g_ctx.initialized = true;
+    g_ctx.fb = esr::Framebuffer{config->color_buffer, config->width, config->height};
+    if (config->depth_buffer) {
+        g_ctx.db = esr::DepthBuffer{config->depth_buffer, config->width, config->height};
+        g_ctx.depth_test = true;
+    }
+    g_ctx.viewport.width = static_cast<float>(config->width);
+    g_ctx.viewport.height = static_cast<float>(config->height);
+    return ESR_OK;
+}
+
+void esr_shutdown(void) {
+    g_ctx = Context{};
+}
+
+esr_result_t esr_get_error(void) {
+    const esr_result_t err = g_ctx.error;
+    g_ctx.error = ESR_OK;
+    return err;
+}
+
+const char* esr_result_string(esr_result_t result) {
+    switch (result) {
+        case ESR_OK:                     return "ESR_OK";
+        case ESR_ERROR_INVALID_ARGUMENT: return "ESR_ERROR_INVALID_ARGUMENT";
+        case ESR_ERROR_INVALID_ENUM:     return "ESR_ERROR_INVALID_ENUM";
+        case ESR_ERROR_NOT_INITIALIZED:  return "ESR_ERROR_NOT_INITIALIZED";
+        case ESR_ERROR_INVALID_STATE:    return "ESR_ERROR_INVALID_STATE";
+    }
+    return "ESR_ERROR_UNKNOWN";
+}
+
+void esr_clear_color(uint8_t r, uint8_t g, uint8_t b) {
+    if (!require_context()) return;
+    uint8_t* p = g_ctx.fb.color;
+    const size_t pixels = static_cast<size_t>(g_ctx.fb.width) * g_ctx.fb.height;
+    if (r == g && g == b) {
+        memset(p, r, pixels * 3);
+        return;
+    }
+    for (size_t i = 0; i < pixels; ++i, p += 3) {
+        p[0] = r;
+        p[1] = g;
+        p[2] = b;
+    }
+}
+
+void esr_clear_depth(float depth) {
+    if (!require_context()) return;
+    if (!(depth >= 0.0f)) depth = 0.0f; // also maps NaN to the near plane
+    esr::clear_depth(g_ctx.db, esr::to_depth16(depth));
+}
+
+/* ------------------------------------------------------------------ */
+/* Pipeline state                                                       */
+/* ------------------------------------------------------------------ */
+
+void esr_set_viewport(int x, int y, int width, int height) {
+    if (!require_context()) return;
+    if (width <= 0 || height <= 0) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.viewport.x = static_cast<float>(x);
+    g_ctx.viewport.y = static_cast<float>(y);
+    g_ctx.viewport.width = static_cast<float>(width);
+    g_ctx.viewport.height = static_cast<float>(height);
+}
+
+void esr_set_cull_mode(esr_cull_mode_t mode) {
+    if (!require_context()) return;
+    if (!to_cull(mode, g_ctx.state.cull_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+}
+
+void esr_set_front_face(esr_front_face_t face) {
+    if (!require_context()) return;
+    if (!to_front_face(face, g_ctx.state.front_face)) set_error(ESR_ERROR_INVALID_ENUM);
+}
+
+void esr_set_polygon_mode(esr_polygon_mode_t mode) {
+    if (!require_context()) return;
+    if (!to_polygon(mode, g_ctx.state.polygon_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+}
+
+void esr_set_interp_mode(esr_interp_mode_t mode) {
+    if (!require_context()) return;
+    if (!to_interp(mode, g_ctx.state.interp_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+}
+
+void esr_set_depth_test(int enable) {
+    if (!require_context()) return;
+    g_ctx.depth_test = (enable != 0);
+}
+
+void esr_set_depth_func(esr_depth_func_t func) {
+    if (!require_context()) return;
+    if (!to_depth_func(func, g_ctx.state.depth_func)) set_error(ESR_ERROR_INVALID_ENUM);
+}
+
+void esr_bind_shaders(esr_vertex_shader_fn vs, esr_pixel_shader_fn ps, const void* uniforms) {
+    if (!require_context()) return;
+    g_ctx.vertex_shader = vs;
+    g_ctx.pixel_shader = ps;
+    g_ctx.uniforms = uniforms;
+}
+
+void esr_set_mvp(const esr_mat4_t* mvp) {
+    if (!require_context()) return;
+    if (!mvp) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.mvp = to_core(*mvp);
+}
+
+/* ------------------------------------------------------------------ */
+/* Draw calls                                                           */
+/* ------------------------------------------------------------------ */
+
+void esr_bind_vertex_buffer(const void* vertices, uint32_t vertex_count, uint32_t stride) {
+    if (!require_context()) return;
+    if ((!vertices && vertex_count > 0) || (vertices && stride == 0)) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.vertices = static_cast<const uint8_t*>(vertices);
+    g_ctx.vertex_count = vertices ? vertex_count : 0;
+    g_ctx.stride = stride;
+}
+
+uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
+    if (!require_context()) return 0;
+
+    const uint32_t usable = index_count - index_count % 3; // drop incomplete triangle
+    if (usable == 0) return 0;
+    if (!indices) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return 0;
+    }
+    if (!g_ctx.vertices) {
+        set_error(ESR_ERROR_INVALID_STATE);
+        return 0;
+    }
+    const bool builtin_vs = (g_ctx.vertex_shader == nullptr);
+    if (builtin_vs && g_ctx.stride < sizeof(esr_vertex_t)) {
+        set_error(ESR_ERROR_INVALID_STATE);
+        return 0;
+    }
+    // Validate everything up front: a bad draw renders nothing.
+    for (uint32_t i = 0; i < usable; ++i) {
+        if (indices[i] >= g_ctx.vertex_count) {
+            set_error(ESR_ERROR_INVALID_ARGUMENT);
+            return 0;
+        }
+    }
+
+    const esr::PipelineState& st = g_ctx.state;
+    esr::DepthBuffer* db = (g_ctx.depth_test && g_ctx.db.data) ? &g_ctx.db : nullptr;
+    const esr::PixelShader ps = g_ctx.pixel_shader;
+    const void* uniforms = g_ctx.uniforms;
+
+    uint32_t pixels = 0;
+    for (uint32_t i = 0; i < usable; i += 3) {
+        esr::ScreenTriangle tris[esr::ESR_MAX_CLIPPED_TRIANGLES];
+        int n;
+        if (builtin_vs) {
+            const esr::Vertex3D v0 = load_builtin_vertex(indices[i + 0]);
+            const esr::Vertex3D v1 = load_builtin_vertex(indices[i + 1]);
+            const esr::Vertex3D v2 = load_builtin_vertex(indices[i + 2]);
+            n = esr::process_triangle(v0, v1, v2, g_ctx.mvp, g_ctx.viewport, tris,
+                                      st.cull_mode, st.front_face, st.interp_mode);
+        } else {
+            const uint8_t* base = g_ctx.vertices;
+            const size_t stride = g_ctx.stride;
+            n = esr::process_triangle(base + indices[i + 0] * stride,
+                                      base + indices[i + 1] * stride,
+                                      base + indices[i + 2] * stride,
+                                      vertex_shader_trampoline, uniforms, g_ctx.viewport, tris,
+                                      st.cull_mode, st.front_face, st.interp_mode);
+        }
+        for (int t = 0; t < n; ++t) {
+            pixels += static_cast<uint32_t>(
+                esr::rasterize_triangle(tris[t], g_ctx.fb, db, st.depth_func, st.polygon_mode,
+                                        ps, uniforms, st.interp_mode));
+        }
+    }
+    return pixels;
+}
+
+/* ------------------------------------------------------------------ */
+/* Matrix helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+esr_mat4_t esr_mat4_identity(void) { return to_c(esr::mat4_identity()); }
+
+esr_mat4_t esr_mat4_mul(const esr_mat4_t* a, const esr_mat4_t* b) {
+    if (!a || !b) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return esr_mat4_identity();
+    }
+    return to_c(esr::mat4_mul_mat4(to_core(*a), to_core(*b)));
+}
+
+esr_mat4_t esr_mat4_translate(float x, float y, float z) {
+    return to_c(esr::mat4_translate(esr::Vec3{x, y, z}));
+}
+
+esr_mat4_t esr_mat4_scale(float x, float y, float z) {
+    return to_c(esr::mat4_scale(esr::Vec3{x, y, z}));
+}
+
+esr_mat4_t esr_mat4_rotate_x(float radians) { return to_c(esr::mat4_rotate_x(radians)); }
+esr_mat4_t esr_mat4_rotate_y(float radians) { return to_c(esr::mat4_rotate_y(radians)); }
+esr_mat4_t esr_mat4_rotate_z(float radians) { return to_c(esr::mat4_rotate_z(radians)); }
+
+esr_mat4_t esr_mat4_perspective(float fov_y, float aspect, float near_z, float far_z) {
+    return to_c(esr::mat4_perspective(fov_y, aspect, near_z, far_z));
+}
+
+esr_mat4_t esr_mat4_look_at(esr_vec3_t eye, esr_vec3_t target, esr_vec3_t up) {
+    return to_c(esr::mat4_look_at(to_core(eye), to_core(target), to_core(up)));
+}
+
+esr_vec4_t esr_mat4_mul_vec4(const esr_mat4_t* m, esr_vec4_t v) {
+    if (!m) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return v;
+    }
+    const esr::Vec4 r = esr::mat4_mul_vec4(to_core(*m), esr::Vec4{v.x, v.y, v.z, v.w});
+    esr_vec4_t out = {r.x, r.y, r.z, r.w};
+    return out;
+}
+
+} // extern "C"

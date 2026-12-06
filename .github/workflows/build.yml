@@ -32,6 +32,11 @@ jobs:
       - name: Run 3D Pipeline Desktop Renderer
         run: ./build_desktop/esr_desktop
 
+      - name: Run C API Example (pure C consumer)
+        run: |
+          ./build_desktop/esr_c_api_example
+          test -s output/desktop/c_api.ppm
+
       - name: Verify Output PPM Frame
         run: |
           test -f output/desktop/frame.ppm
