@@ -173,6 +173,10 @@ def main():
                         help="Output header file path")
     parser.add_argument("--name", required=True,
                         help="Model name (used for C identifiers, e.g. 'cube')")
+    parser.add_argument("--normalize", action="store_true",
+                        help="Center model at (0,0,0) and scale to fit within [-1, 1]")
+    parser.add_argument("--scale", type=float, default=1.0,
+                        help="Uniform scale factor to apply to all vertices")
 
     args = parser.parse_args()
 
@@ -200,6 +204,21 @@ def main():
     if len(vertices) > 65535:
         print(f"ERROR: Too many vertices ({len(vertices)}) for uint16_t indices.", file=sys.stderr)
         sys.exit(1)
+
+    if args.normalize:
+        xs = [v[0] for v in vertices]
+        ys = [v[1] for v in vertices]
+        zs = [v[2] for v in vertices]
+        cx = (min(xs) + max(xs)) / 2.0
+        cy = (min(ys) + max(ys)) / 2.0
+        cz = (min(zs) + max(zs)) / 2.0
+        max_extent = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+        scale = (2.0 / max_extent) if max_extent > 0 else 1.0
+        vertices = [((x - cx) * scale, (y - cy) * scale, (z - cz) * scale) for (x, y, z) in vertices]
+        print(f"Normalized: centered at ({cx:.2f}, {cy:.2f}, {cz:.2f}), scaled by {scale:.4f}")
+    elif args.scale != 1.0:
+        vertices = [(x * args.scale, y * args.scale, z * args.scale) for (x, y, z) in vertices]
+        print(f"Scaled vertices by {args.scale:.4f}")
 
     if file_colors and len(file_colors) == len(vertices):
         print(f"Using {len(file_colors)} vertex colors from .obj file.")

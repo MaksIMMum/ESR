@@ -16,6 +16,7 @@
 #include "models/cube.h"
 #include "models/icosphere.h"
 #include "models/pyramid.h"
+#include "models/drone.h"
 
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
@@ -36,6 +37,7 @@
 //   1 : Unit Cube (12 tris)
 //   2 : Icosphere (80 tris)
 //   3 : Pyramid (6 tris)
+//   4 : Drone (1264 tris)
 //  -1 : Auto-cycle through all models every few seconds
 #define ACTIVE_MODEL_ID        0
 
@@ -98,6 +100,7 @@ static const ModelConfig MODELS[] = {
     {&CUBE_MESH,      "Unit Cube (12 tris)",            3.4f, esr::WindingOrder::CW},
     {&ICOSPHERE_MESH, "Icosphere (80 tris)",            2.8f, esr::WindingOrder::CCW},
     {&PYRAMID_MESH,   "Pyramid (6 tris)",               3.2f, esr::WindingOrder::CW},
+    {&DRONE_MESH,     "Low-Poly Drone (1264 tris)",     3.2f, esr::WindingOrder::CCW},
 };
 
 static constexpr int NUM_MODELS = sizeof(MODELS) / sizeof(MODELS[0]);
@@ -239,7 +242,7 @@ extern "C" void app_main(void) {
 #endif
 
     float angle_x = deg_to_rad(20.0f);
-    float angle_y = 0.0f;
+    float angle_y = deg_to_rad(35.0f);
     uint32_t frame_count = 0;
 
     printf("[ESR Config] Active Model: #%d (%s)\n", current_model_id, MODELS[current_model_id].name);
