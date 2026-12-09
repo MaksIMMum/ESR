@@ -228,9 +228,10 @@ inline bool is_triangle_culled(float signed_area,
 ClipVertex transform_mvp(const Vertex3D& vertex, const Mat4& mvp);
 
 /**
- * Maximum number of triangles clip_triangle_near() can produce from one input triangle.
+ * Maximum number of triangles one input triangle can produce after clipping
+ * (near + far planes: up to a pentagon = 3 triangles; near only: 2).
  */
-constexpr int ESR_MAX_CLIPPED_TRIANGLES = 2;
+constexpr int ESR_MAX_CLIPPED_TRIANGLES = 3;
 
 /**
  * Clip a clip-space triangle against the near plane (z >= -w).
@@ -255,6 +256,15 @@ constexpr int ESR_MAX_CLIPPED_TRIANGLES = 2;
  * @return Number of triangles written to `out` (0, 1 or 2).
  */
 int clip_triangle_near(const ClipTriangle& in, ClipTriangle out[ESR_MAX_CLIPPED_TRIANGLES]);
+
+/**
+ * Clip against the near plane (z >= -w) and then the far plane (z <= w).
+ * Geometry beyond the far plane is removed, like OpenGL, so it can never show
+ * up with a clamped / wrong depth. A triangle that only crosses the near
+ * plane gives exactly the same output as clip_triangle_near().
+ * @return Number of triangles written to `out` (0 to 3).
+ */
+int clip_triangle_near_far(const ClipTriangle& in, ClipTriangle out[ESR_MAX_CLIPPED_TRIANGLES]);
 
 /**
  * Perform perspective division: Clip Space -> Normalized Device Coordinates (NDC).
@@ -315,11 +325,14 @@ int process_clip_triangle(ClipTriangle& tri,
  * Gives exactly the decision process_clip_triangle() would make, from the
  * positions alone, so expensive per-triangle work (lighting) can be skipped.
  * Returns false whenever clipping would be needed (decided later).
+ * If screen_y_range is given it receives the triangle's screen y extent
+ * {min, max} when that is known (no clipping needed), else {-inf, +inf}.
  */
 bool clip_triangle_early_reject(const ClipTriangle& tri,
                                 const Viewport& vp,
                                 CullMode cull_mode,
-                                WindingOrder front_face);
+                                WindingOrder front_face,
+                                float* screen_y_range = nullptr);
 
 /**
  * Programmable geometry stage for one triangle using a Vertex Shader callback:

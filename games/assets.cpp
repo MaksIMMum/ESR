@@ -16,6 +16,7 @@ static Mesh from_model(const esr::Mesh3D& m) {
     out.vc = m.vertex_count;
     out.i = m.indices;
     out.ic = m.index_count;
+    mesh_compute_bounds(out);
     return out;
 }
 

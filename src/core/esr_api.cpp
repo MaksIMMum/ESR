@@ -11,6 +11,7 @@
  */
 #include "esr/esr.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "esr/esr_depth.hpp"
@@ -24,6 +25,25 @@ static_assert(ESR_MAX_VARYING_COUNT == esr::ESR_MAX_VARYINGS,
               "esr.h ESR_MAX_VARYING_COUNT must match the core limit");
 
 namespace {
+
+/*
+ * Post-transform vertex cache for the built-in vertex path. Indexed meshes
+ * share most vertices between several triangles; the cache keeps the clip
+ * position (and world position for lighting) of recently used indices so each
+ * shared vertex is transformed about once per draw instead of once per
+ * triangle corner. Direct mapped, tagged with a per-draw generation, part of
+ * the context (no heap): ESR_VCACHE_SIZE * ~56 bytes.
+ */
+#ifndef ESR_VCACHE_SIZE
+#define ESR_VCACHE_SIZE 64 // power of two
+#endif
+struct CachedVertex {
+    uint32_t       gen = 0; // draw generation that filled the entry (0 = empty)
+    uint32_t       index = 0;
+    esr::Vec4      clip;    // mvp * position
+    esr::Vec3      world;   // model * position (valid when lighting is on)
+    esr::Vec3      color;
+};
 
 struct Context {
     bool initialized = false;
@@ -45,39 +65,31 @@ struct Context {
     const uint8_t* vertices = nullptr;
     uint32_t vertex_count = 0;
     uint32_t stride = 0;
-};
 
-Context g_ctx; // constant-initialized: no static-init guard, no heap
+    CachedVertex vcache[ESR_VCACHE_SIZE] = {};
+    uint32_t vcache_gen = 0;
+};
 
 /*
- * Post-transform vertex cache for the built-in vertex path. Indexed meshes
- * share most vertices between several triangles; the cache keeps the clip
- * position (and world position for lighting) of recently used indices so each
- * shared vertex is transformed about once per draw instead of once per
- * triangle corner. Direct mapped, tagged with a per-draw generation, static
- * (no heap): ESR_VCACHE_SIZE * ~56 bytes.
+ * ESR_MAX_CONTEXTS independent contexts (constant-initialized: no static-init
+ * guard, no heap). Each thread / core selects one with esr_make_current();
+ * a thread that never calls it uses context 0, so single-threaded programs
+ * see exactly one global context, as before.
  */
-#ifndef ESR_VCACHE_SIZE
-#define ESR_VCACHE_SIZE 64 // power of two
-#endif
-struct CachedVertex {
-    uint32_t       gen;   // draw generation that filled the entry (0 = empty)
-    uint32_t       index;
-    esr::Vec4      clip;  // mvp * position
-    esr::Vec3      world; // model * position (valid when lighting is on)
-    esr::Vec3      color;
-};
-CachedVertex g_vcache[ESR_VCACHE_SIZE];
-uint32_t     g_vcache_gen = 0;
+Context g_contexts[ESR_MAX_CONTEXTS];
+thread_local Context* t_ctx = &g_contexts[0];
+
+inline Context& ctx() { return *t_ctx; }
+
 
 void set_error(esr_result_t err) {
-    if (g_ctx.error == ESR_OK) { // keep the oldest unread error (glGetError semantics)
-        g_ctx.error = err;
+    if (ctx().error == ESR_OK) { // keep the oldest unread error (glGetError semantics)
+        ctx().error = err;
     }
 }
 
 bool require_context() {
-    if (!g_ctx.initialized) {
+    if (!ctx().initialized) {
         // Recorded even without a context so misuse is still observable.
         set_error(ESR_ERROR_NOT_INITIALIZED);
         return false;
@@ -162,7 +174,7 @@ inline bool is_finite(float v) { return v - v == 0.0f; } // false for NaN and +-
 void vertex_shader_trampoline(const void* in, esr::VertexOut* out, const void* uniforms) {
     esr_vertex_out_t c;
     memset(&c, 0, sizeof(c));
-    g_ctx.vertex_shader(in, &c, uniforms);
+    ctx().vertex_shader(in, &c, uniforms);
 
     out->clip_pos = esr::Vec4{c.clip_pos.x, c.clip_pos.y, c.clip_pos.z, c.clip_pos.w};
     const uint8_t n = c.varying_count > ESR_MAX_VARYING_COUNT ? ESR_MAX_VARYING_COUNT : c.varying_count;
@@ -174,8 +186,54 @@ void vertex_shader_trampoline(const void* in, esr::VertexOut* out, const void* u
 
 inline esr::Vertex3D load_builtin_vertex(uint32_t index) {
     esr_vertex_t v; // memcpy: the user buffer + stride may be unaligned
-    memcpy(&v, g_ctx.vertices + static_cast<size_t>(index) * g_ctx.stride, sizeof(v));
+    memcpy(&v, ctx().vertices + static_cast<size_t>(index) * ctx().stride, sizeof(v));
     return esr::Vertex3D{to_core(v.position), to_core(v.color)};
+}
+
+/** Calls fn(y0, y1) for every run of consecutive rows [y0, y1) this context owns. */
+template <typename Fn>
+void for_each_owned_rows(const esr::Framebuffer& fb, Fn fn) {
+    if (!esr::fb_banded(fb)) {
+        fn(0, fb.height);
+        return;
+    }
+    int y = fb.row_lo;
+    const int y_end = fb.row_hi < fb.height ? fb.row_hi : fb.height;
+    while (y < y_end) {
+        if (!esr::fb_row_owned(fb, y)) {
+            ++y;
+            continue;
+        }
+        int end = y + 1;
+        while (end < y_end && esr::fb_row_owned(fb, end)) ++end;
+        fn(y, end);
+        y = end;
+    }
+}
+
+void clear_color_rows(const esr::Framebuffer& fb, int y0, int y1, uint8_t r, uint8_t g, uint8_t b) {
+    const size_t first = static_cast<size_t>(y0) * fb.width;
+    const size_t pixels = static_cast<size_t>(y1 - y0) * fb.width;
+    if (fb.format == esr::PixelFormat::RGB565) {
+        const uint16_t c = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        uint16_t* q = reinterpret_cast<uint16_t*>(fb.color) + first;
+        if ((c & 0xFF) == (c >> 8)) {
+            memset(q, c & 0xFF, pixels * 2);
+            return;
+        }
+        for (size_t i = 0; i < pixels; ++i) q[i] = c;
+        return;
+    }
+    uint8_t* p = fb.color + first * 3;
+    if (r == g && g == b) {
+        memset(p, r, pixels * 3);
+        return;
+    }
+    for (size_t i = 0; i < pixels; ++i, p += 3) {
+        p[0] = r;
+        p[1] = g;
+        p[2] = b;
+    }
 }
 
 } // namespace
@@ -187,30 +245,41 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 esr_result_t esr_init(const esr_config_t* config) {
+    return esr_init_ex(config, ESR_FORMAT_RGB888);
+}
+
+esr_result_t esr_init_ex(const esr_config_t* config, esr_pixel_format_t format) {
     if (!config || !config->color_buffer || config->width <= 0 || config->height <= 0) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return ESR_ERROR_INVALID_ARGUMENT;
     }
-
-    g_ctx = Context{};
-    g_ctx.initialized = true;
-    g_ctx.fb = esr::Framebuffer{config->color_buffer, config->width, config->height};
-    if (config->depth_buffer) {
-        g_ctx.db = esr::DepthBuffer{config->depth_buffer, config->width, config->height};
-        g_ctx.depth_test = true;
+    const bool is565 = (format == ESR_FORMAT_RGB565);
+    if ((format != ESR_FORMAT_RGB888 && !is565) ||
+        (is565 && (reinterpret_cast<uintptr_t>(config->color_buffer) & 1u))) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT); // unknown format / misaligned RGB565 buffer
+        return ESR_ERROR_INVALID_ARGUMENT;
     }
-    g_ctx.viewport.width = static_cast<float>(config->width);
-    g_ctx.viewport.height = static_cast<float>(config->height);
+
+    ctx() = Context{};
+    ctx().initialized = true;
+    ctx().fb = esr::Framebuffer{config->color_buffer, config->width, config->height,
+                                is565 ? esr::PixelFormat::RGB565 : esr::PixelFormat::RGB888};
+    if (config->depth_buffer) {
+        ctx().db = esr::DepthBuffer{config->depth_buffer, config->width, config->height};
+        ctx().depth_test = true;
+    }
+    ctx().viewport.width = static_cast<float>(config->width);
+    ctx().viewport.height = static_cast<float>(config->height);
     return ESR_OK;
 }
 
 void esr_shutdown(void) {
-    g_ctx = Context{};
+    ctx() = Context{};
 }
 
 esr_result_t esr_get_error(void) {
-    const esr_result_t err = g_ctx.error;
-    g_ctx.error = ESR_OK;
+    const esr_result_t err = ctx().error;
+    ctx().error = ESR_OK;
     return err;
 }
 
@@ -227,23 +296,76 @@ const char* esr_result_string(esr_result_t result) {
 
 void esr_clear_color(uint8_t r, uint8_t g, uint8_t b) {
     if (!require_context()) return;
-    uint8_t* p = g_ctx.fb.color;
-    const size_t pixels = static_cast<size_t>(g_ctx.fb.width) * g_ctx.fb.height;
-    if (r == g && g == b) {
-        memset(p, r, pixels * 3);
-        return;
-    }
-    for (size_t i = 0; i < pixels; ++i, p += 3) {
-        p[0] = r;
-        p[1] = g;
-        p[2] = b;
-    }
+    const esr::Framebuffer& fb = ctx().fb;
+    for_each_owned_rows(fb, [&](int y0, int y1) { clear_color_rows(fb, y0, y1, r, g, b); });
 }
 
 void esr_clear_depth(float depth) {
     if (!require_context()) return;
     if (!(depth >= 0.0f)) depth = 0.0f; // also maps NaN to the near plane
-    esr::clear_depth(g_ctx.db, esr::to_depth16(depth));
+    const uint16_t v = esr::to_depth16(depth);
+    esr::DepthBuffer& db = ctx().db;
+    if (!esr::fb_banded(ctx().fb)) {
+        esr::clear_depth(db, v);
+        return;
+    }
+    if (!db.data) return;
+    for_each_owned_rows(ctx().fb, [&](int y0, int y1) {
+        uint16_t* d = db.data + static_cast<size_t>(y0) * db.width;
+        const size_t n = static_cast<size_t>(y1 - y0) * db.width;
+        if ((v & 0xFF) == (v >> 8)) memset(d, v & 0xFF, n * sizeof(uint16_t));
+        else
+            for (size_t i = 0; i < n; ++i) d[i] = v;
+    });
+}
+
+esr_result_t esr_make_current(int slot) {
+    if (slot < 0 || slot >= ESR_MAX_CONTEXTS) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return ESR_ERROR_INVALID_ARGUMENT;
+    }
+    t_ctx = &g_contexts[slot];
+    return ESR_OK;
+}
+
+void esr_set_discard_key(int enable, uint16_t key) {
+    if (!require_context()) return;
+    ctx().fb.discard = enable != 0;
+    ctx().fb.discard_key = key;
+}
+
+void esr_set_row_range(int y0, int y1) {
+    if (!require_context()) return;
+    esr::Framebuffer& fb = ctx().fb;
+    if (y0 < 0) y0 = 0;
+    if (y1 > fb.height) y1 = fb.height;
+    if (y1 < y0) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    fb.row_lo = y0;
+    fb.row_hi = y1;
+    esr::fb_update_banded(fb);
+}
+
+void esr_set_row_bands(int band_rows, int band_count, int band_index) {
+    if (!require_context()) return;
+    esr::Framebuffer& fb = ctx().fb;
+    if (band_rows <= 0 || band_count <= 1) {
+        fb.band_rows = 0;
+        fb.band_count = 1;
+        fb.band_index = 0;
+        esr::fb_update_banded(fb);
+        return;
+    }
+    if (band_index < 0 || band_index >= band_count) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    fb.band_rows = band_rows;
+    fb.band_count = band_count;
+    fb.band_index = band_index;
+    esr::fb_update_banded(fb);
 }
 
 /* ------------------------------------------------------------------ */
@@ -256,47 +378,47 @@ void esr_set_viewport(int x, int y, int width, int height) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.viewport.x = static_cast<float>(x);
-    g_ctx.viewport.y = static_cast<float>(y);
-    g_ctx.viewport.width = static_cast<float>(width);
-    g_ctx.viewport.height = static_cast<float>(height);
+    ctx().viewport.x = static_cast<float>(x);
+    ctx().viewport.y = static_cast<float>(y);
+    ctx().viewport.width = static_cast<float>(width);
+    ctx().viewport.height = static_cast<float>(height);
 }
 
 void esr_set_cull_mode(esr_cull_mode_t mode) {
     if (!require_context()) return;
-    if (!to_cull(mode, g_ctx.state.cull_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+    if (!to_cull(mode, ctx().state.cull_mode)) set_error(ESR_ERROR_INVALID_ENUM);
 }
 
 void esr_set_front_face(esr_front_face_t face) {
     if (!require_context()) return;
-    if (!to_front_face(face, g_ctx.state.front_face)) set_error(ESR_ERROR_INVALID_ENUM);
+    if (!to_front_face(face, ctx().state.front_face)) set_error(ESR_ERROR_INVALID_ENUM);
 }
 
 void esr_set_polygon_mode(esr_polygon_mode_t mode) {
     if (!require_context()) return;
-    if (!to_polygon(mode, g_ctx.state.polygon_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+    if (!to_polygon(mode, ctx().state.polygon_mode)) set_error(ESR_ERROR_INVALID_ENUM);
 }
 
 void esr_set_interp_mode(esr_interp_mode_t mode) {
     if (!require_context()) return;
-    if (!to_interp(mode, g_ctx.state.interp_mode)) set_error(ESR_ERROR_INVALID_ENUM);
+    if (!to_interp(mode, ctx().state.interp_mode)) set_error(ESR_ERROR_INVALID_ENUM);
 }
 
 void esr_set_depth_test(int enable) {
     if (!require_context()) return;
-    g_ctx.depth_test = (enable != 0);
+    ctx().depth_test = (enable != 0);
 }
 
 void esr_set_depth_func(esr_depth_func_t func) {
     if (!require_context()) return;
-    if (!to_depth_func(func, g_ctx.state.depth_func)) set_error(ESR_ERROR_INVALID_ENUM);
+    if (!to_depth_func(func, ctx().state.depth_func)) set_error(ESR_ERROR_INVALID_ENUM);
 }
 
 void esr_bind_shaders(esr_vertex_shader_fn vs, esr_pixel_shader_fn ps, const void* uniforms) {
     if (!require_context()) return;
-    g_ctx.vertex_shader = vs;
-    g_ctx.pixel_shader = ps;
-    g_ctx.uniforms = uniforms;
+    ctx().vertex_shader = vs;
+    ctx().pixel_shader = ps;
+    ctx().uniforms = uniforms;
 }
 
 void esr_set_mvp(const esr_mat4_t* mvp) {
@@ -305,7 +427,7 @@ void esr_set_mvp(const esr_mat4_t* mvp) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.mvp = to_core(*mvp);
+    ctx().mvp = to_core(*mvp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -315,7 +437,7 @@ void esr_set_mvp(const esr_mat4_t* mvp) {
 void esr_set_light(const esr_light_t* light) {
     if (!require_context()) return;
     if (!light) {
-        g_ctx.lighting.lighting_enabled = false;
+        ctx().lighting.lighting_enabled = false;
         return;
     }
     const esr::Vec3 dir = to_core(light->direction);
@@ -324,9 +446,9 @@ void esr_set_light(const esr_light_t* light) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.lighting.light = esr::make_directional_light(dir, to_core(light->diffuse),
+    ctx().lighting.light = esr::make_directional_light(dir, to_core(light->diffuse),
                                                        to_core(light->ambient));
-    g_ctx.lighting.lighting_enabled = true;
+    ctx().lighting.lighting_enabled = true;
 }
 
 void esr_set_model(const esr_mat4_t* model) {
@@ -335,13 +457,13 @@ void esr_set_model(const esr_mat4_t* model) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.model = to_core(*model);
+    ctx().model = to_core(*model);
 }
 
 void esr_set_fog(const esr_fog_t* fog) {
     if (!require_context()) return;
     if (!fog) {
-        g_ctx.lighting.fog_enabled = false;
+        ctx().lighting.fog_enabled = false;
         return;
     }
     if (!is_finite(fog->start) || !is_finite(fog->end) || !(fog->start >= 0.0f) ||
@@ -349,10 +471,10 @@ void esr_set_fog(const esr_fog_t* fog) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.lighting.fog.start = fog->start;
-    g_ctx.lighting.fog.end = fog->end;
-    g_ctx.lighting.fog.color = to_core(fog->color);
-    g_ctx.lighting.fog_enabled = true;
+    ctx().lighting.fog.start = fog->start;
+    ctx().lighting.fog.end = fog->end;
+    ctx().lighting.fog.color = to_core(fog->color);
+    ctx().lighting.fog_enabled = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -365,9 +487,9 @@ void esr_bind_vertex_buffer(const void* vertices, uint32_t vertex_count, uint32_
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return;
     }
-    g_ctx.vertices = static_cast<const uint8_t*>(vertices);
-    g_ctx.vertex_count = vertices ? vertex_count : 0;
-    g_ctx.stride = stride;
+    ctx().vertices = static_cast<const uint8_t*>(vertices);
+    ctx().vertex_count = vertices ? vertex_count : 0;
+    ctx().stride = stride;
 }
 
 /**
@@ -377,29 +499,32 @@ void esr_bind_vertex_buffer(const void* vertices, uint32_t vertex_count, uint32_
  * with esr::default_vertex_shader and lighting it first.
  */
 static uint32_t draw_builtin(const uint16_t* indices, uint32_t usable, esr::DepthBuffer* db) {
-    const esr::PipelineState& st = g_ctx.state;
-    const esr::LightingState& lighting = g_ctx.lighting;
+    Context& c = ctx();
+    const esr::PipelineState& st = c.state;
+    const esr::LightingState& lighting = c.lighting;
     const bool lit = lighting.lighting_enabled || lighting.fog_enabled;
+    const bool banded = esr::fb_banded(c.fb);
 
-    if (++g_vcache_gen == 0) { // wrapped: invalidate everything
-        memset(g_vcache, 0, sizeof(g_vcache));
-        g_vcache_gen = 1;
+    CachedVertex* vcache = c.vcache;
+    if (++c.vcache_gen == 0) { // wrapped: invalidate everything
+        for (CachedVertex& e : c.vcache) e.gen = 0;
+        c.vcache_gen = 1;
     }
-    const uint32_t gen = g_vcache_gen;
+    const uint32_t gen = c.vcache_gen;
 
     uint32_t pixels = 0;
     for (uint32_t i = 0; i < usable; i += 3) {
         const CachedVertex* cv[3];
         for (int k = 0; k < 3; ++k) {
             const uint32_t idx = indices[i + k];
-            CachedVertex& e = g_vcache[idx & (ESR_VCACHE_SIZE - 1)];
+            CachedVertex& e = vcache[idx & (ESR_VCACHE_SIZE - 1)];
             if (e.gen != gen || e.index != idx) {
                 const esr::Vertex3D v = load_builtin_vertex(idx);
                 e.gen = gen;
                 e.index = idx;
-                e.clip = esr::transform_mvp(v, g_ctx.mvp).position;
+                e.clip = esr::transform_mvp(v, c.mvp).position;
                 e.color = v.color;
-                if (lighting.lighting_enabled) e.world = esr::model_transform_point(g_ctx.model, v.position);
+                if (lighting.lighting_enabled) e.world = esr::model_transform_point(c.model, v.position);
             }
             cv[k] = &e;
         }
@@ -410,7 +535,17 @@ static uint32_t draw_builtin(const uint16_t* indices, uint32_t usable, esr::Dept
             tri.v[k].color = cv[k]->color;
         }
         // Back faces / degenerate triangles: skip before paying for lighting.
-        if (esr::clip_triangle_early_reject(tri, g_ctx.viewport, st.cull_mode, st.front_face)) continue;
+        float yr[2];
+        if (esr::clip_triangle_early_reject(tri, c.viewport, st.cull_mode, st.front_face,
+                                            banded ? yr : nullptr))
+            continue;
+        // Multi-core: a triangle entirely in other cores' rows is skipped before
+        // lighting and setup. The bound is padded by 2 rows (vertices are
+        // snapped to 1/16 px later), so a row it covers is never missed.
+        if (banded && yr[0] > -1.0e6f && yr[1] < 1.0e6f &&
+            !esr::fb_any_row_owned(c.fb, static_cast<int>(floorf(yr[0])) - 2,
+                                   static_cast<int>(ceilf(yr[1])) + 2))
+            continue;
 
         if (lit) {
             const esr::Vec3 world[3] = {cv[0]->world, cv[1]->world, cv[2]->world};
@@ -428,12 +563,12 @@ static uint32_t draw_builtin(const uint16_t* indices, uint32_t usable, esr::Dept
         }
 
         esr::ScreenTriangle tris[esr::ESR_MAX_CLIPPED_TRIANGLES];
-        const int n = esr::process_clip_triangle(tri, g_ctx.viewport, tris, st.cull_mode,
+        const int n = esr::process_clip_triangle(tri, c.viewport, tris, st.cull_mode,
                                                  st.front_face, st.interp_mode);
         for (int t = 0; t < n; ++t) {
             pixels += static_cast<uint32_t>(
-                esr::rasterize_triangle(tris[t], g_ctx.fb, db, st.depth_func, st.polygon_mode,
-                                        g_ctx.pixel_shader, g_ctx.uniforms, st.interp_mode));
+                esr::rasterize_triangle(tris[t], c.fb, db, st.depth_func, st.polygon_mode,
+                                        c.pixel_shader, c.uniforms, st.interp_mode));
         }
     }
     return pixels;
@@ -448,29 +583,29 @@ uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
         set_error(ESR_ERROR_INVALID_ARGUMENT);
         return 0;
     }
-    if (!g_ctx.vertices) {
+    if (!ctx().vertices) {
         set_error(ESR_ERROR_INVALID_STATE);
         return 0;
     }
-    const bool builtin_vs = (g_ctx.vertex_shader == nullptr);
-    if (builtin_vs && g_ctx.stride < sizeof(esr_vertex_t)) {
+    const bool builtin_vs = (ctx().vertex_shader == nullptr);
+    if (builtin_vs && ctx().stride < sizeof(esr_vertex_t)) {
         set_error(ESR_ERROR_INVALID_STATE);
         return 0;
     }
     // Validate everything up front: a bad draw renders nothing.
     for (uint32_t i = 0; i < usable; ++i) {
-        if (indices[i] >= g_ctx.vertex_count) {
+        if (indices[i] >= ctx().vertex_count) {
             set_error(ESR_ERROR_INVALID_ARGUMENT);
             return 0;
         }
     }
 
-    const esr::PipelineState& st = g_ctx.state;
-    esr::DepthBuffer* db = (g_ctx.depth_test && g_ctx.db.data) ? &g_ctx.db : nullptr;
+    const esr::PipelineState& st = ctx().state;
+    esr::DepthBuffer* db = (ctx().depth_test && ctx().db.data) ? &ctx().db : nullptr;
     if (builtin_vs) return draw_builtin(indices, usable, db);
-    const esr::PixelShader ps = g_ctx.pixel_shader;
-    const void* uniforms = g_ctx.uniforms;
-    const bool lit = g_ctx.lighting.lighting_enabled || g_ctx.lighting.fog_enabled;
+    const esr::PixelShader ps = ctx().pixel_shader;
+    const void* uniforms = ctx().uniforms;
+    const bool lit = ctx().lighting.lighting_enabled || ctx().lighting.fog_enabled;
 
     uint32_t pixels = 0;
     for (uint32_t i = 0; i < usable; i += 3) {
@@ -482,22 +617,22 @@ uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
                                   load_builtin_vertex(indices[i + 2])};
             if (lit) {
                 esr::Vertex3D in[3] = {v[0], v[1], v[2]};
-                esr::light_triangle(in, g_ctx.model, g_ctx.mvp, g_ctx.lighting, st.front_face, v);
+                esr::light_triangle(in, ctx().model, ctx().mvp, ctx().lighting, st.front_face, v);
             }
-            n = esr::process_triangle(v[0], v[1], v[2], g_ctx.mvp, g_ctx.viewport, tris,
+            n = esr::process_triangle(v[0], v[1], v[2], ctx().mvp, ctx().viewport, tris,
                                       st.cull_mode, st.front_face, st.interp_mode);
         } else {
-            const uint8_t* base = g_ctx.vertices;
-            const size_t stride = g_ctx.stride;
+            const uint8_t* base = ctx().vertices;
+            const size_t stride = ctx().stride;
             n = esr::process_triangle(base + indices[i + 0] * stride,
                                       base + indices[i + 1] * stride,
                                       base + indices[i + 2] * stride,
-                                      vertex_shader_trampoline, uniforms, g_ctx.viewport, tris,
+                                      vertex_shader_trampoline, uniforms, ctx().viewport, tris,
                                       st.cull_mode, st.front_face, st.interp_mode);
         }
         for (int t = 0; t < n; ++t) {
             pixels += static_cast<uint32_t>(
-                esr::rasterize_triangle(tris[t], g_ctx.fb, db, st.depth_func, st.polygon_mode,
+                esr::rasterize_triangle(tris[t], ctx().fb, db, st.depth_func, st.polygon_mode,
                                         ps, uniforms, st.interp_mode));
         }
     }

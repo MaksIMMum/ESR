@@ -8,6 +8,11 @@
  * portrait panel. Left stick + button = player 1, right stick + button =
  * player 2 (the single-player drone game uses both sticks).
  * Hold both buttons for ~1 s to return to the menu.
+ *
+ * Two-core rendering: the game task (core 1) runs the game logic and records
+ * the frame, then both cores draw it at once, each its own block of rows
+ * (the split moves every frame so both finish together). Output is identical
+ * to single-core rendering. Set GAMES_CORES=1 to use one core.
  */
 #include <math.h>
 #include <stdio.h>
@@ -33,6 +38,15 @@
 // games expect +Y = up. Flip here if your sticks are mounted differently.
 #ifndef GAME_INVERT_Y
 #define GAME_INVERT_Y 1
+#endif
+
+// Cores used for rendering (1 or 2) and the row layout (GAMES_SPLIT_AUTO =
+// one balanced block per core; or a stripe height in rows).
+#ifndef GAMES_CORES
+#define GAMES_CORES 2
+#endif
+#ifndef GAMES_STRIPE
+#define GAMES_STRIPE GAMES_SPLIT_AUTO
 #endif
 
 // 1 = run the on-device benchmark at boot (pio run -e games_bench).
@@ -66,8 +80,60 @@ static void read_input(game_input_t* in) {
 /** Async: converts + scales into a DMA buffer and returns; the SPI transfer
  *  overlaps the next frame. Blocks only while the previous frame is still
  *  on the wire (240x240 RGB565 at 40 MHz SPI = ~23 ms -> ~43 FPS ceiling). */
-static void present(const uint8_t* fb) {
-    st7789_draw_rgb888_scaled(OUT_X, OUT_Y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
+// The games render straight into RGB565 (the panel's format): 51 KB instead of
+// 77 KB for the color buffer, and presenting is a byte swap, not a conversion.
+static void present(const uint16_t* fb) {
+    st7789_draw_rgb565_scaled(OUT_X, OUT_Y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
+}
+
+/* ------------------------------------------------------------------ */
+/* Two-core rendering                                                   */
+/* ------------------------------------------------------------------ */
+
+static TaskHandle_t s_game_task = NULL;
+static TaskHandle_t s_render_task = NULL;
+static int          s_cores = 1;
+
+// Core 0: waits for a recorded frame, draws worker 1's rows, reports back.
+static void render_task(void*) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        games_frame_render(1);
+        xTaskNotifyGive(s_game_task);
+    }
+}
+
+#define RENDER_TASK_STACK (12 * 1024)
+
+/** Use 1 or 2 cores from the next frame on. */
+static bool set_cores(int cores, const esr_config_t* cfg) {
+    if (cores > 1 && !s_render_task) {
+        if (xTaskCreatePinnedToCore(render_task, "esr_render", RENDER_TASK_STACK, NULL, 5,
+                                    &s_render_task, 0) != pdPASS) {
+            printf("WARNING: no render task, using one core\n");
+            cores = 1;
+        }
+    }
+    if (!games_set_workers(cores, GAMES_STRIPE, cfg, ESR_FORMAT_RGB565)) {
+        printf("WARNING: games_set_workers(%d) failed, using one core\n", cores);
+        games_set_workers(1, 0, cfg, ESR_FORMAT_RGB565);
+        cores = 1;
+    }
+    s_cores = cores;
+    return cores > 1;
+}
+
+/** Game logic + record on this core, then both cores draw their rows. */
+static void frame(const game_input_t* in, float dt) {
+    if (s_cores <= 1) {
+        games_frame(in, dt);
+        return;
+    }
+    games_frame_begin(in, dt);
+    xTaskNotifyGive(s_render_task);         // core 0: worker 1
+    games_frame_render(0);                  // core 1: worker 0
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY); // wait for core 0
+    games_frame_end();
 }
 
 #if GAMES_BENCHMARK
@@ -100,14 +166,16 @@ static void bot_input(game_id_t id, game_input_t* in, float* hold, float dt) {
     if (id == GAME_DRONE) in->p[1].y = 0.9f; // keep flying forward
 }
 
-static void run_benchmark(const uint8_t* fb) {
+static void run_benchmark(const uint16_t* fb, const esr_config_t* cfg) {
     const game_id_t ids[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE};
-    const float seconds = 10.0f;
-    printf("\n=== ESR Arcade benchmark: %.0f s per game, %dx%d -> %dx%d ===\n", (double)seconds,
-           GAME_W, GAME_H, OUT_W, OUT_H);
-    printf("%-13s | %6s | %15s | %10s | %9s\n", "game", "FPS", "game ms avg/max", "present ms",
-           "tris avg");
-    for (game_id_t id : ids) {
+    const float seconds = 8.0f;
+    printf("\n=== ESR Arcade benchmark: %.0f s per game and core count, %dx%d -> %dx%d ===\n",
+           (double)seconds, GAME_W, GAME_H, OUT_W, OUT_H);
+    printf("%-13s %5s | %6s | %15s | %10s | %9s | %5s\n", "game", "cores", "FPS", "game ms avg/max",
+           "present ms", "tris avg", "split");
+    for (game_id_t id : ids)
+    for (int cores = 1; cores <= GAMES_CORES; ++cores) {
+        set_cores(cores, cfg);
         games_start(id, true);
         game_input_t in = {};
         float hold[2] = {0, 0};
@@ -122,7 +190,7 @@ static void run_benchmark(const uint8_t* fb) {
             last = now;
             bot_input(id, &in, hold, dt);
             const int64_t t0 = esp_timer_get_time();
-            games_frame(&in, dt);
+            frame(&in, dt);
             const int64_t t1 = esp_timer_get_time();
             present(fb);
             const int64_t t2 = esp_timer_get_time();
@@ -142,12 +210,18 @@ static void run_benchmark(const uint8_t* fb) {
         }
         const int n = frames > 11 ? frames - 11 : 1;
         const float secs = (float)(esp_timer_get_time() - begin) * 1e-6f;
-        printf("%-13s | %6.1f | %6.1f / %6.1f | %10.1f | %9.0f\n", games_name(id),
+        game_status_t st;
+        games_status(&st);
+        printf("%-13s %5d | %6.1f | %6.1f / %6.1f | %10.1f | %9.0f | %5d\n", games_name(id), cores,
                (double)(frames / secs), (double)(game_us / 1000.0 / n),
-               (double)(worst_us / 1000.0), (double)(present_us / 1000.0 / n), tris / n);
-        if (esr_get_error() != ESR_OK) printf("  (ESR error during %s)\n", games_name(id));
+               (double)(worst_us / 1000.0), (double)(present_us / 1000.0 / n), tris / n,
+               st.split_row);
+        if (esr_get_error() != ESR_OK || st.esr_error != 0)
+            printf("  (ESR error during %s)\n", games_name(id));
     }
-    printf("present ms ~= time blocked on the SPI link; FPS is capped near 1000/23 ms.\n\n");
+    printf("game ms = logic + rendering; present ms ~= time blocked on the SPI link\n"
+           "(FPS is capped near 1000/23 ms). split = first row drawn by core 0.\n\n");
+    set_cores(GAMES_CORES, cfg);
     games_start(GAME_MENU, false);
 }
 #endif
@@ -164,6 +238,7 @@ extern "C" void app_main(void) {
 }
 
 static void game_task(void*) {
+    s_game_task = xTaskGetCurrentTaskHandle();
 
     if (st7789_init() != ESP_OK) printf("WARNING: ST7789 init failed\n");
     st7789_fill_color(0x0000);
@@ -171,7 +246,7 @@ static void game_task(void*) {
 
     // Color + depth buffers first, so they get the fast internal SRAM.
     const char *fb_where, *db_where;
-    uint8_t* fb = (uint8_t*)alloc_fast((size_t)GAME_W * GAME_H * 3, &fb_where);
+    uint16_t* fb = (uint16_t*)alloc_fast((size_t)GAME_W * GAME_H * sizeof(uint16_t), &fb_where);
     uint16_t* db = (uint16_t*)alloc_fast((size_t)GAME_W * GAME_H * sizeof(uint16_t), &db_where);
     if (!fb || !db) {
         printf("FATAL: out of memory for %dx%d buffers\n", GAME_W, GAME_H);
@@ -180,8 +255,8 @@ static void game_task(void*) {
     printf("Render %dx%d -> %dx%d | color: %s, depth: %s\n", GAME_W, GAME_H, OUT_W, OUT_H, fb_where,
            db_where);
 
-    const esr_config_t cfg = {fb, db, GAME_W, GAME_H};
-    if (esr_init(&cfg) != ESR_OK || !games_init(fb)) {
+    const esr_config_t cfg = {(uint8_t*)fb, db, GAME_W, GAME_H};
+    if (esr_init_ex(&cfg, ESR_FORMAT_RGB565) != ESR_OK || !games_init((uint8_t*)fb, ESR_FORMAT_RGB565)) {
         printf("FATAL: ESR / games init failed\n");
         vTaskDelete(NULL);
     }
@@ -189,8 +264,10 @@ static void game_task(void*) {
            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
+    if (set_cores(GAMES_CORES, &cfg)) printf("Rendering on 2 cores\n");
+
 #if GAMES_BENCHMARK
-    run_benchmark(fb);
+    run_benchmark(fb, &cfg);
 #endif
 
     int64_t last_us = esp_timer_get_time();
@@ -207,7 +284,7 @@ static void game_task(void*) {
         read_input(&in);
 
         const int64_t t0 = esp_timer_get_time();
-        games_frame(&in, dt);
+        frame(&in, dt);
         const int64_t t1 = esp_timer_get_time();
         const esr_result_t err = esr_get_error();
         if (err != ESR_OK) printf("ESR error: %s\n", esr_result_string(err));

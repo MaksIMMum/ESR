@@ -23,6 +23,7 @@
 
 #include "esr/esr.h"
 #include "game.h"
+#include "games_workers.hpp"
 
 static uint8_t  s_color[GAME_H][GAME_W][3];
 static uint16_t s_depth[GAME_H][GAME_W];
@@ -60,10 +61,13 @@ int main(int, char**) {
     SDL_RenderSetLogicalSize(ren, GAME_W, GAME_H);
 
     const esr_config_t cfg = {&s_color[0][0][0], &s_depth[0][0], GAME_W, GAME_H};
-    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0])) {
+    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0], ESR_FORMAT_RGB888)) {
         fprintf(stderr, "ESR / games init failed\n");
         return 1;
     }
+    // Render on two threads like the ESP32 does on its two cores.
+    GameWorkers workers;
+    if (games_set_workers(2, GAMES_SPLIT_AUTO, &cfg, ESR_FORMAT_RGB888)) workers.start(2);
 
     SDL_GameController* pads[2] = {nullptr, nullptr};
     Uint64 last = SDL_GetPerformanceCounter();
@@ -126,7 +130,7 @@ int main(int, char**) {
         const Uint64 now = SDL_GetPerformanceCounter();
         const float dt = (float)(now - last) / (float)SDL_GetPerformanceFrequency();
         last = now;
-        games_frame(&in, dt);
+        workers.frame(&in, dt);
         const esr_result_t err = esr_get_error();
         if (err != ESR_OK) fprintf(stderr, "ESR error: %s\n", esr_result_string(err));
 

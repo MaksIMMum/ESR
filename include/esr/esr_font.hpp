@@ -42,6 +42,15 @@ inline void draw_char(Framebuffer& fb, int x, int y, char c,
             int py = y + row;
             if (py < 0 || py >= fb.height) continue;
 
+            if (fb.format == PixelFormat::RGB565) {
+                uint16_t* q = reinterpret_cast<uint16_t*>(fb.color) + (py * fb.width + px);
+                if (bits & (1 << row)) {
+                    *q = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                } else if (draw_bg) {
+                    *q = static_cast<uint16_t>(((bg_r & 0xF8) << 8) | ((bg_g & 0xFC) << 3) | (bg_b >> 3));
+                }
+                continue;
+            }
             uint8_t* p = fb.color + (py * fb.width + px) * 3;
             if (bits & (1 << row)) {
                 p[0] = r;

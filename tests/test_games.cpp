@@ -9,17 +9,22 @@
  *   - drone: flying straight through the first gate counts it, respawn
  *   - a long random-input "fuzz" run of every game checking invariants
  *     (no ESR errors, scores in range, something rendered every frame)
+ *   - multi-core rendering: 2 workers (stripes, halves; sequential and on two
+ *     threads) produce exactly the same frames as 1 worker
  * Finally prints the per-frame rendering workload of every game.
  *
  *   ./test_games [fuzz_seconds_per_game]
  */
 #include <math.h>
 #include <stdio.h>
+
+#include <chrono>
 #include <stdlib.h>
 #include <string.h>
 
 #include "esr/esr.h"
 #include "game.h"
+#include "games_workers.hpp"
 
 static uint8_t  s_color[GAME_H][GAME_W][3];
 static uint16_t s_depth[GAME_H][GAME_W];
@@ -247,10 +252,91 @@ static Workload fuzz_game(game_id_t id, bool vs_cpu, float seconds) {
     return w;
 }
 
+/** FNV-1a of the color buffer. */
+static uint64_t frame_hash() {
+    const uint8_t* p = &s_color[0][0][0];
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < sizeof(s_color); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+/**
+ * Multi-core rendering: the same game with the same input, rendered with
+ * 1 worker and with 2 workers in several layouts, must give identical frames.
+ */
+static void test_multicore(const esr_config_t& cfg) {
+    struct Mode {
+        const char* name;
+        int workers, stripe;
+        bool threads;
+    };
+    const Mode modes[] = {
+        {"1 core", 1, 0, false},
+        {"2 workers, stripes 8, 1 thread", 2, 8, false},
+        {"2 cores, stripes 8", 2, 8, true},
+        {"2 cores, halves (80)", 2, GAME_H / 2, true},
+        {"2 cores, stripes 1", 2, 1, true},
+        {"2 cores, stripes 7 (uneven)", 2, 7, true},
+        {"2 cores, auto split", 2, GAMES_SPLIT_AUTO, true},
+        {"2 workers, auto split, 1 thread", 2, GAMES_SPLIT_AUTO, false},
+    };
+    const int NMODES = (int)(sizeof(modes) / sizeof(modes[0]));
+    const game_id_t games[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE};
+    const int FRAMES = 240;
+    static uint64_t ref[FRAMES];
+    double ms[NMODES] = {};
+
+    for (game_id_t id : games) {
+        for (int m = 0; m < NMODES; ++m) {
+            const Mode& md = modes[m];
+            CHECK(games_set_workers(md.workers, md.stripe, &cfg, ESR_FORMAT_RGB888), "set workers");
+            GameWorkers threads;
+            if (md.threads) threads.start(md.workers);
+            games_start(id, true);
+            s_rng = 777u + (uint32_t)id;
+            game_input_t in = {};
+            float hold[2] = {0, 0};
+            int mismatch = -1, errors = 0;
+            uint64_t px_total = 0;
+            static uint64_t ref_px[GAME_COUNT];
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < FRAMES; ++f) {
+                random_input(in, hold);
+                if (id == GAME_MENU) in = game_input_t{}; // menu keeps its selection: leave it alone
+                if (in.p[0].down && in.p[1].down) in.p[1].down = false;
+                if (md.threads) threads.frame(&in, DT);
+                else games_frame(&in, DT);
+                const game_status_t s = status();
+                if (esr_get_error() != ESR_OK || s.esr_error != 0) ++errors;
+                px_total += s.pixels;
+                const uint64_t h = frame_hash();
+                if (m == 0) ref[f] = h;
+                else if (h != ref[f] && mismatch < 0) mismatch = f;
+            }
+            ms[m] += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0).count();
+            if (m == 0) ref_px[id] = px_total;
+            CHECK(mismatch < 0, "%s / %s: frame %d differs from 1 core", games_name(id), md.name,
+                  mismatch);
+            CHECK(errors == 0, "%s / %s: %d frames with ESR errors", games_name(id), md.name, errors);
+            CHECK(px_total == ref_px[id], "%s / %s: pixel count %llu != %llu", games_name(id),
+                  md.name, (unsigned long long)px_total, (unsigned long long)ref_px[id]);
+        }
+    }
+    CHECK(games_set_workers(1, 0, &cfg, ESR_FORMAT_RGB888), "back to 1 worker");
+    CHECK(!games_set_workers(3, 8, &cfg, ESR_FORMAT_RGB888), "3 workers rejected");
+    CHECK(!games_set_workers(2, -1, &cfg, ESR_FORMAT_RGB888), "negative stripe rejected");
+
+    printf("multi-core rendering (all games, %d frames each; desktop timing, includes game logic):\n",
+           FRAMES);
+    for (int m = 0; m < NMODES; ++m)
+        printf("  %-32s %8.2f ms/frame  x%.2f\n", modes[m].name, ms[m] / (6.0 * FRAMES), ms[0] / ms[m]);
+}
+
 int main(int argc, char** argv) {
     const float fuzz_seconds = (argc > 1) ? (float)atof(argv[1]) : 60.0f;
     const esr_config_t cfg = {&s_color[0][0][0], &s_depth[0][0], GAME_W, GAME_H};
-    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0])) {
+    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0], ESR_FORMAT_RGB888)) {
         printf("init failed\n");
         return 1;
     }
@@ -264,6 +350,7 @@ int main(int argc, char** argv) {
     test_sumo_ring_out();
     test_hockey_own_goal();
     test_drone();
+    test_multicore(cfg);
 
     printf("random-input runs: %.0f s of game time per game/mode\n", (double)fuzz_seconds);
     const struct { game_id_t id; bool cpu; } runs[] = {
@@ -285,7 +372,8 @@ int main(int argc, char** argv) {
         }
         const Workload w = fuzz_game(r.id, r.cpu, fuzz_seconds);
         printf("%-13s %-6s | %7.0f / %6u | %8.0f / %7u | %10u\n", games_name(r.id),
-               r.id == GAME_DRONE ? "1P" : (r.cpu ? "vs CPU" : "2P"), w.tris_sum / w.frames,
+               r.id == GAME_DRONE ? "1P" : (r.cpu ? "vs CPU" : "2P"),
+               w.tris_sum / w.frames,
                w.tris_max, w.px_sum / w.frames, w.px_max, w.calls_max);
     }
 

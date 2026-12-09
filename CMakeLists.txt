@@ -157,15 +157,21 @@ if(ESR_BUILD_DESKTOP OR NOT DEFINED ENV{IDF_PATH})
     # Plays every game with scripted input, saves screenshots, checks for errors.
     add_executable(esr_games_headless ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/games_headless.cpp)
     target_compile_options(esr_games_headless PRIVATE -Wall -Wextra -O2)
-    target_link_libraries(esr_games_headless PRIVATE esr_games_lib)
+    find_package(Threads REQUIRED)
+    target_include_directories(esr_games_headless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop)
+    target_link_libraries(esr_games_headless PRIVATE esr_games_lib Threads::Threads)
     # Gameplay assertions + random-input invariant run (20 s per game in CI).
     add_executable(test_games ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_games.cpp)
     target_compile_options(test_games PRIVATE -Wall -Wextra -O2)
-    target_link_libraries(test_games PRIVATE esr_games_lib)
+    target_include_directories(test_games PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop)
+    target_link_libraries(test_games PRIVATE esr_games_lib Threads::Threads)
     add_test(NAME test_games COMMAND test_games 20)
 
     add_test(NAME test_games_smoke
              COMMAND esr_games_headless ${CMAKE_CURRENT_BINARY_DIR}/games_smoke 12
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    add_test(NAME test_games_smoke_2cores
+             COMMAND esr_games_headless ${CMAKE_CURRENT_BINARY_DIR}/games_smoke_2cores 12 2
              WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
     # -------------------------------------------------------------
@@ -194,9 +200,10 @@ if(ESR_BUILD_DESKTOP OR NOT DEFINED ENV{IDF_PATH})
 
         # Playable ESR Arcade window (keyboard or a gamepad with two sticks).
         add_executable(esr_games ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/games_sdl.cpp)
-        target_include_directories(esr_games PRIVATE ${SDL2_INCLUDE_DIRS})
+        target_include_directories(esr_games PRIVATE ${SDL2_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop)
         target_compile_options(esr_games PRIVATE -Wall -Wextra -O2)
-        target_link_libraries(esr_games PRIVATE esr_games_lib ${SDL2_LIBRARIES})
+        target_link_libraries(esr_games PRIVATE esr_games_lib ${SDL2_LIBRARIES} Threads::Threads)
     endif()
 
 else()

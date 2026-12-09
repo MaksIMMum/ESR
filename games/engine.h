@@ -89,7 +89,12 @@ struct Mesh {
     uint32_t            vc;
     const uint16_t*     i;
     uint32_t            ic;
+    esr_vec3_t          center; /* object-space bounding sphere, used to skip */
+    float               radius; /* draws that are completely outside the view */
 };
+
+/** Fill m.center / m.radius from its vertices. */
+void mesh_compute_bounds(Mesh& m);
 
 /** Allocate the shared pool (once). */
 bool mesh_pool_init(void);
@@ -154,10 +159,28 @@ esr_mat4_t xform(esr_vec3_t pos, float yaw, float pitch, float roll, esr_vec3_t 
 inline esr_mat4_t xform_y(esr_vec3_t pos, float yaw, float s) {
     return xform(pos, yaw, 0.0f, 0.0f, v3(s, s, s));
 }
-/** Draw a mesh with a world matrix. Returns pixels written. */
+/**
+ * Draw a mesh with a world matrix. Returns pixels written. Meshes whose
+ * bounding sphere is completely outside the view frustum are skipped without
+ * touching the pipeline (they could not write a pixel with the LESS depth test).
+ */
 uint32_t draw(const Mesh& m, const esr_mat4_t& world);
 /** Per-frame draw statistics (reset by games_frame()). */
-struct DrawStats { uint32_t triangles, pixels, calls; };
+struct DrawStats { uint32_t triangles, pixels, calls, culled; };
+
+/*
+ * Frame recording for multi-core rendering. Between rec_begin() and rec_end()
+ * scene_begin / draw / hud_* are recorded instead of drawn (draw() returns 0).
+ * rec_replay() then draws the recorded frame with the calling thread's ESR
+ * context, HUD limited to the rows [row_lo, row_hi) and the row bands (same
+ * rules as esr_set_row_range / esr_set_row_bands), and returns the pixels
+ * written. Several threads may replay concurrently.
+ */
+void     rec_begin(void);
+void     rec_end(void);
+uint32_t rec_replay(int row_lo, int row_hi, int band_rows, int band_count, int band_index);
+uint32_t rec_dropped(void); /* commands lost to a failed allocation this frame */
+size_t   rec_bytes(void);   /* size of the recorded frame */
 extern DrawStats g_draw_stats;
 
 /** Project a world point to screen pixels. False if behind the camera. */
@@ -179,7 +202,7 @@ static constexpr Rgb8 C_GREEN  = {110, 230, 120};
 static constexpr Rgb P1_RGB = {0.92f, 0.20f, 0.18f};
 static constexpr Rgb P2_RGB = {0.18f, 0.45f, 0.95f};
 
-void hud_set_target(uint8_t* rgb888);
+void hud_set_target(uint8_t* color, bool rgb565);
 int  hud_text_width(const char* s, int scale);
 /** Text with a 1-pixel dark drop shadow. */
 void hud_text(int x, int y, const char* s, Rgb8 c, int scale);

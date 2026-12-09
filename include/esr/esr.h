@@ -179,8 +179,17 @@ typedef uint16_t (*esr_pixel_shader_fn)(const float* varyings,
  * Render target description. All buffers are owned by the caller and must
  * outlive the context (place them in SRAM / PSRAM / static storage as needed).
  */
+/** Pixel layout of the color buffer. */
+typedef enum esr_pixel_format_t {
+    ESR_FORMAT_RGB888 = 0, /* 3 bytes per pixel R, G, B (default)                       */
+    ESR_FORMAT_RGB565 = 1  /* uint16_t per pixel, native endian, R in bits 15..11:
+                              the display format - a third smaller and no conversion
+                              before sending it to an RGB565 panel                     */
+} esr_pixel_format_t;
+
 typedef struct esr_config_t {
-    uint8_t*  color_buffer; /* RGB888, row-major, width * height * 3 bytes (required) */
+    uint8_t*  color_buffer; /* row-major; width * height * 3 bytes for RGB888 (esr_init),
+                               see esr_init_ex() for RGB565 (required)                  */
     uint16_t* depth_buffer; /* 16-bit depth, width * height entries (NULL = no depth) */
     int       width;        /* > 0 */
     int       height;       /* > 0 */
@@ -196,6 +205,51 @@ typedef struct esr_config_t {
  * Buffers are not cleared. Returns ESR_OK or ESR_ERROR_INVALID_ARGUMENT.
  */
 esr_result_t esr_init(const esr_config_t* config);
+
+/**
+ * Same as esr_init() with an explicit color buffer format. With
+ * ESR_FORMAT_RGB565 the color buffer holds width * height uint16_t pixels
+ * (2-byte aligned): a third less memory than RGB888, and an RGB565 display can
+ * be fed without a conversion pass. Pixels are identical to an RGB888 render
+ * truncated to RGB565. esr_init(c) == esr_init_ex(c, ESR_FORMAT_RGB888).
+ */
+esr_result_t esr_init_ex(const esr_config_t* config, esr_pixel_format_t format);
+
+/* ------------------------------------------------------------------ */
+/* Multi-core rendering                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Number of independent contexts (e.g. one per CPU core). */
+#define ESR_MAX_CONTEXTS 2
+
+/**
+ * Select the context the calling thread uses for every other esr_* call
+ * (0 .. ESR_MAX_CONTEXTS - 1). A thread that never calls this uses context 0,
+ * so single-threaded code needs nothing. Each context has its own state,
+ * error and vertex cache; initialise each one with esr_init()/esr_init_ex().
+ */
+esr_result_t esr_make_current(int slot);
+
+/**
+ * Restrict the current context to some rows of the target, so several cores
+ * can render one frame together: the context writes (and clears) only rows y
+ * with (y / band_rows) % band_count == band_index. band_count <= 1 or
+ * band_rows <= 0 = all rows (the default after esr_init).
+ *
+ * Typical use: contexts 0 and 1 on the same color / depth buffers, bands
+ * (8, 2, 0) and (8, 2, 1), and both cores issue the same draws. Rows are
+ * rasterized independently, so the result is pixel-identical to rendering
+ * everything on one core, and the cores never write the same pixel.
+ */
+void esr_set_row_bands(int band_rows, int band_count, int band_index);
+
+/**
+ * Restrict the current context to the rows [y0, y1) (combined with the row
+ * bands above). E.g. core 0: (0, split), core 1: (split, height), with the
+ * split moved every frame to balance the cores. (0, height) = all rows, the
+ * default after esr_init. y1 < y0 is ESR_ERROR_INVALID_ARGUMENT.
+ */
+void esr_set_row_range(int y0, int y1);
 
 /** Destroy the context. Subsequent calls fail with ESR_ERROR_NOT_INITIALIZED. */
 void esr_shutdown(void);
@@ -242,6 +296,15 @@ void esr_set_depth_func(esr_depth_func_t func);
 void esr_bind_shaders(esr_vertex_shader_fn vs,
                       esr_pixel_shader_fn ps,
                       const void* uniforms);
+
+/**
+ * Color-key transparency for pixel shaders (alpha test). While enabled, a
+ * pixel whose pixel shader returns exactly `key` (RGB565) is discarded: it
+ * writes neither color nor depth, so whatever is behind stays visible. Used
+ * for sprites, fences and foliage. Applies to esr_bind_shaders() pixel
+ * shaders only. Default: disabled (esr_init resets it).
+ */
+void esr_set_discard_key(int enable, uint16_t key);
 
 /** Model-View-Projection matrix used by the built-in vertex path. Copied. */
 void esr_set_mvp(const esr_mat4_t* mvp);

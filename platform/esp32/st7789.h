@@ -50,6 +50,14 @@ void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
                                int src_w, int src_h, const uint8_t *rgb888_data);
 
 /**
+ * @brief Same as st7789_draw_rgb888_scaled() for a native-endian RGB565 source
+ *        (e.g. an ESR_FORMAT_RGB565 framebuffer): only a byte swap per pixel,
+ *        no colour conversion. Pixels match the RGB888 path exactly.
+ */
+void st7789_draw_rgb565_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
+                               int src_w, int src_h, const uint16_t *rgb565_data);
+
+/**
  * @brief Block until all queued asynchronous display transfers have completed.
  */
 void st7789_wait_idle(void);
