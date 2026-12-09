@@ -533,6 +533,77 @@ static void test_far_plane(void) {
     CHECK(esr_get_error() == ESR_OK);
 }
 
+/* Pixel shader for the discard test: the left half (x varying < 0) returns
+   the key color, the right half solid red. */
+#define KEY565 0x0821u
+static uint16_t key_ps(const float* varyings, const void* uniforms) {
+    (void)uniforms;
+    return varyings[0] < 0.0f ? (uint16_t)KEY565 : esr_rgb565(1.0f, 0.0f, 0.0f);
+}
+
+static void key_vs(const void* vertex, esr_vertex_out_t* out, const void* uniforms) {
+    const my_vertex_t* v = (const my_vertex_t*)vertex;
+    (void)uniforms;
+    out->clip_pos.x = v->pos[0];
+    out->clip_pos.y = v->pos[1];
+    out->clip_pos.z = v->shade; /* depth from the shade field */
+    out->clip_pos.w = 1.0f;
+    out->varyings[0] = v->pos[0];
+    out->varying_count = 1;
+}
+
+static void test_discard_key(void) {
+    static const uint16_t quad_idx[6] = {0, 1, 2, 0, 2, 3};
+    my_vertex_t near_q[4];
+    esr_vertex_t back[4];
+    const float xs[4] = {-0.9f, 0.9f, 0.9f, -0.9f}, ys[4] = {-0.9f, -0.9f, 0.9f, 0.9f};
+    int i;
+    const int lx = W / 4, rx = 3 * W / 4, y = H / 2;
+
+    memset(near_q, 0, sizeof(near_q));
+    for (i = 0; i < 4; ++i) {
+        near_q[i].pos[0] = xs[i];
+        near_q[i].pos[1] = ys[i];
+        near_q[i].shade = -0.5f; /* nearer than the back quad */
+    }
+
+    /* Off (default): the key is an ordinary color and depth is written. */
+    init_default();
+    esr_clear_color(0, 0, 0);
+    esr_clear_depth(1.0f);
+    esr_bind_shaders(key_vs, key_ps, NULL);
+    esr_bind_vertex_buffer(near_q, 4, sizeof(my_vertex_t));
+    CHECK(esr_draw_indexed(quad_idx, 6) > 0);
+    CHECK(px(lx, y)[0] != 0 || px(lx, y)[1] != 0 || px(lx, y)[2] != 0);
+    CHECK(g_depth[y][lx] < 0xFFFF);
+
+    /* On: key pixels write neither color nor depth. */
+    init_default();
+    esr_clear_color(0, 0, 0);
+    esr_clear_depth(1.0f);
+    esr_bind_shaders(key_vs, key_ps, NULL);
+    esr_set_discard_key(1, (uint16_t)KEY565);
+    esr_bind_vertex_buffer(near_q, 4, sizeof(my_vertex_t));
+    CHECK(esr_draw_indexed(quad_idx, 6) > 0);
+    CHECK(px(lx, y)[0] == 0 && px(lx, y)[1] == 0 && px(lx, y)[2] == 0);
+    CHECK(g_depth[y][lx] == 0xFFFF);
+    CHECK(px(rx, y)[0] == 255 && px(rx, y)[1] == 0);
+    CHECK(g_depth[y][rx] < 0xFFFF);
+
+    /* A farther surface drawn afterwards shows through the holes only. */
+    esr_set_discard_key(0, 0);
+    esr_bind_shaders(NULL, NULL, NULL);
+    back[0] = make_vertex(-1.0f, -1.0f, 0.5f, 0, 1, 0);
+    back[1] = make_vertex( 1.0f, -1.0f, 0.5f, 0, 1, 0);
+    back[2] = make_vertex( 1.0f,  1.0f, 0.5f, 0, 1, 0);
+    back[3] = make_vertex(-1.0f,  1.0f, 0.5f, 0, 1, 0);
+    esr_bind_vertex_buffer(back, 4, sizeof(esr_vertex_t));
+    esr_draw_indexed(quad_idx, 6);
+    CHECK(px(lx, y)[1] == 255);                     /* green through the hole */
+    CHECK(px(rx, y)[0] == 255 && px(rx, y)[1] == 0); /* red kept in front     */
+    CHECK(esr_get_error() == ESR_OK);
+}
+
 static void test_validation(void) {
     static const uint16_t bad_idx[6] = {0, 1, 2, 0, 1, 3};
     init_default();
@@ -716,6 +787,7 @@ int main(void) {
     test_rgb565();
     test_multi_context();
     test_far_plane();
+    test_discard_key();
     esr_shutdown();
 
     printf("test_esr_api: %d checks, %d failures\n", g_checks, g_failures);

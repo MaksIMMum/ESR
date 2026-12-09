@@ -42,6 +42,11 @@ struct Framebuffer {
     int band_count = 1;
     int band_index = 0;
     bool banded = false; /* cached: not every row is owned (see fb_update_banded) */
+
+    /* Color-key discard for pixel shaders (esr_set_discard_key): a shaded
+       pixel equal to discard_key writes neither color nor depth. */
+    bool discard = false;
+    uint16_t discard_key = 0;
 };
 
 /** Recompute fb.banded after changing the row fields. */

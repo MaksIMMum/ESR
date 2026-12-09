@@ -328,6 +328,12 @@ esr_result_t esr_make_current(int slot) {
     return ESR_OK;
 }
 
+void esr_set_discard_key(int enable, uint16_t key) {
+    if (!require_context()) return;
+    ctx().fb.discard = enable != 0;
+    ctx().fb.discard_key = key;
+}
+
 void esr_set_row_range(int y0, int y1) {
     if (!require_context()) return;
     esr::Framebuffer& fb = ctx().fb;

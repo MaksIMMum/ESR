@@ -337,13 +337,10 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
         for (int x = k0; x <= k1; ++x) {
             {
                 bool pass = true;
+                uint16_t frag_z = 0;
                 if constexpr (HasDepth) {
-                    const uint16_t frag_z = to_u16_depth(static_cast<int32_t>(z));
-                    if (eval_depth_test(frag_z, *dp, d.func)) {
-                        *dp = frag_z;
-                    } else {
-                        pass = false;
-                    }
+                    frag_z = to_u16_depth(static_cast<int32_t>(z));
+                    pass = eval_depth_test(frag_z, *dp, d.func);
                 }
 
                 if (pass) {
@@ -358,12 +355,23 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                         frag = persp_v;
                     }
                     if constexpr (UseShader) {
-                        uint16_t col565 = pixel_shader(frag, uniforms);
-                        PW::c565(p, col565);
+                        const uint16_t col565 = pixel_shader(frag, uniforms);
+                        // Depth is written only for kept pixels, so a discarded
+                        // (see-through) pixel leaves what is behind it visible.
+                        if (!(fb.discard && col565 == fb.discard_key)) {
+                            if constexpr (HasDepth) {
+                                *dp = frag_z;
+                            }
+                            PW::c565(p, col565);
+                            ++written;
+                        }
                     } else {
+                        if constexpr (HasDepth) {
+                            *dp = frag_z;
+                        }
                         PW::rgb(p, unit_to_u8(frag[0]), unit_to_u8(frag[1]), unit_to_u8(frag[2]));
+                        ++written;
                     }
-                    ++written;
                 }
             }
 

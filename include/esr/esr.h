@@ -297,6 +297,15 @@ void esr_bind_shaders(esr_vertex_shader_fn vs,
                       esr_pixel_shader_fn ps,
                       const void* uniforms);
 
+/**
+ * Color-key transparency for pixel shaders (alpha test). While enabled, a
+ * pixel whose pixel shader returns exactly `key` (RGB565) is discarded: it
+ * writes neither color nor depth, so whatever is behind stays visible. Used
+ * for sprites, fences and foliage. Applies to esr_bind_shaders() pixel
+ * shaders only. Default: disabled (esr_init resets it).
+ */
+void esr_set_discard_key(int enable, uint16_t key);
+
 /** Model-View-Projection matrix used by the built-in vertex path. Copied. */
 void esr_set_mvp(const esr_mat4_t* mvp);
 
