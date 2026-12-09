@@ -6,6 +6,7 @@
  *
  *   game_input_t in = ...;          // two sticks + two buttons
  *   games_frame(&in, dt_seconds);   // updates the active game and renders it
+ *                                   // (or begin / render per core / end, below)
  *   present(color_buffer);          // push the GAME_W x GAME_H RGB888 frame
  *
  * Rendering goes exclusively through the public C API in esr/esr.h.
@@ -15,6 +16,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "esr/esr.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +45,7 @@ typedef enum game_id_t {
     GAME_TANKS,   /* Tank Duel     - 2P / vs CPU */
     GAME_HOCKEY,  /* Hover Hockey  - 2P / vs CPU */
     GAME_DRONE,   /* Drone Gates   - 1P          */
+    GAME_REACTOR, /* Reactor Run   - 1P, first person */
     GAME_COUNT
 } game_id_t;
 
@@ -54,20 +58,60 @@ typedef struct game_status_t {
     uint32_t  triangles;     /* triangles submitted to esr_draw_indexed() last frame  */
     uint32_t  pixels;        /* pixels written by those draws                         */
     uint32_t  draw_calls;    /* esr_draw_indexed() calls last frame                   */
+    int       workers;       /* cores that rendered it (games_set_workers)             */
+    int       esr_error;     /* ESR error of workers 1.. last frame, or a recording
+                                failure (0 = none); worker 0: esr_get_error()          */
+    int       split_row;     /* GAMES_SPLIT_AUTO: first row of worker 1 (else 0)        */
 } game_status_t;
 
 /**
- * Initialise the games. color_buffer must be the same RGB888 GAME_W x GAME_H
- * buffer given to esr_init() (the HUD text is drawn straight into it).
- * Returns false if the shared mesh pool could not be allocated.
+ * Initialise the games. color_buffer / format must be the GAME_W x GAME_H
+ * buffer and format given to esr_init_ex() (the HUD is drawn straight into
+ * it). Returns false if the shared mesh pool could not be allocated.
  */
-bool games_init(uint8_t* color_buffer);
+bool games_init(uint8_t* color_buffer, esr_pixel_format_t format);
 
 /** Jump straight into a game (vs_cpu: player 2 is the computer). */
 void games_start(game_id_t id, bool vs_cpu);
 
 /** Advance the active game by dt seconds and render one frame. */
 void games_frame(const game_input_t* in, float dt);
+
+/* ------------------------------------------------------------------ */
+/* Multi-core rendering                                                 */
+/* ------------------------------------------------------------------ */
+/*
+ * The frame is computed once and recorded; then every worker (core) draws the
+ * recorded frame, each into its own rows of the shared buffers:
+ *
+ *   games_frame_begin(&in, dt);      // one core: game logic + record the frame
+ *   [in parallel] games_frame_render(k) for k = 0 .. workers - 1
+ *   games_frame_end();               // after all workers have returned
+ *
+ * games_frame() does exactly that on the calling thread. The output is
+ * pixel-identical for any worker count and stripe height.
+ */
+#define GAMES_MAX_WORKERS 2
+
+/** stripe_rows value: one block of rows per worker, resized every frame so
+ *  the workers take equally long (recommended). */
+#define GAMES_SPLIT_AUTO 0
+
+/**
+ * Use `workers` cores (1 = off, the default) with rows dealt out in stripes of
+ * stripe_rows (GAME_H / workers = fixed halves), or GAMES_SPLIT_AUTO. Initialises ESR contexts
+ * 1 .. workers-1 on the same buffers as context 0 (cfg / format as given to
+ * esr_init_ex). Call between frames. Returns false on bad arguments or if the
+ * contexts could not be set up (the previous setting is kept).
+ */
+bool games_set_workers(int workers, int stripe_rows, const esr_config_t* cfg,
+                       esr_pixel_format_t format);
+
+void games_frame_begin(const game_input_t* in, float dt);
+/** Draw worker k's rows of the recorded frame; uses ESR context k. Thread-safe
+ *  for different k. Leaves the calling thread on context 0. */
+void games_frame_render(int worker);
+void games_frame_end(void);
 
 /** Fill *out with the state of the running game. */
 void games_status(game_status_t* out);

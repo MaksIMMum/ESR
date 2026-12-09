@@ -299,56 +299,16 @@ static inline uint16_t rgb888_to_565_be(const uint8_t *p)
     return (uint16_t)((c >> 8) | (c << 8)); // byte-swap for big-endian SPI
 }
 
-void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
-                               int src_w, int src_h, const uint8_t *rgb888_data)
+/* Wait for the bus, set the window and queue frame buffer `dst` as DMA chunks. */
+static void queue_frame(int dst_x, int dst_y, int dst_w, int dst_h, uint16_t *dst)
 {
-    if (!s_spi || !rgb888_data || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0) return;
-
-    const size_t frame_px = (size_t)dst_w * dst_h;
-    if (!ensure_front_buffers(frame_px)) return;
-
-    const bool scaled = (dst_w != src_w) || (dst_h != src_h);
-    if (scaled && !ensure_xmap(dst_w, src_w)) {
-        ESP_LOGE(TAG, "Failed to allocate scaling table");
-        return;
-    }
-
-    // With a single front buffer we must wait until DMA has finished reading it.
-    // With ping-pong buffers the in-flight transfer reads the *other* buffer.
-    if (s_front_count < 2) st7789_wait_idle();
-
-    // 1. Convert RGB888 -> RGB565 (optionally nearest-neighbour upscale)
-    uint16_t *dst = s_front_buf[s_front_idx];
-    if (!scaled) {
-        const uint8_t *src = rgb888_data;
-        for (size_t i = 0; i < frame_px; ++i, src += 3) {
-            dst[i] = rgb888_to_565_be(src);
-        }
-    } else {
-        int prev_sy = -1;
-        for (int y = 0; y < dst_h; ++y) {
-            uint16_t *dst_row = dst + (size_t)y * dst_w;
-            const int sy = (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h);
-            if (sy == prev_sy) {
-                // Duplicate line: reuse the row converted just above
-                memcpy(dst_row, dst_row - dst_w, (size_t)dst_w * sizeof(uint16_t));
-                continue;
-            }
-            const uint8_t *src_row = rgb888_data + (size_t)sy * src_w * 3;
-            for (int x = 0; x < dst_w; ++x) {
-                dst_row[x] = rgb888_to_565_be(src_row + s_xmap[x] * 3);
-            }
-            prev_sy = sy;
-        }
-    }
-
-    // 2. Previous frame must be fully on the wire before we change the LCD window
+    // Previous frame must be fully on the wire before we change the LCD window
     st7789_wait_idle();
 
-    // 3. Set LCD window (short polling command transfers)
+    // Set LCD window (short polling command transfers)
     lcd_set_window(dst_x, dst_y, dst_x + dst_w - 1, dst_y + dst_h - 1);
 
-    // 4. Fire-and-forget: queue the frame as whole-line DMA chunks
+    // Fire-and-forget: queue the frame as whole-line DMA chunks
     int lines_per_chunk = ST7789_MAX_TRANS_BYTES / (dst_w * (int)sizeof(uint16_t));
     if (lines_per_chunk < 1) lines_per_chunk = 1;
     const int min_lines = (dst_h + ST7789_MAX_FRAME_CHUNKS - 1) / ST7789_MAX_FRAME_CHUNKS;
@@ -375,6 +335,85 @@ void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
     }
 
     if (s_front_count == 2) s_front_idx ^= 1;
+}
+
+/* Common checks + buffer selection. Returns the front buffer to fill, or NULL. */
+static uint16_t *begin_frame(int dst_w, int dst_h, int src_w, int src_h, const void *src)
+{
+    if (!s_spi || !src || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0) return NULL;
+    if (!ensure_front_buffers((size_t)dst_w * dst_h)) return NULL;
+    if (((dst_w != src_w) || (dst_h != src_h)) && !ensure_xmap(dst_w, src_w)) {
+        ESP_LOGE(TAG, "Failed to allocate scaling table");
+        return NULL;
+    }
+    // With a single front buffer we must wait until DMA has finished reading it.
+    // With ping-pong buffers the in-flight transfer reads the *other* buffer.
+    if (s_front_count < 2) st7789_wait_idle();
+    return s_front_buf[s_front_idx];
+}
+
+void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
+                               int src_w, int src_h, const uint8_t *rgb888_data)
+{
+    uint16_t *dst = begin_frame(dst_w, dst_h, src_w, src_h, rgb888_data);
+    if (!dst) return;
+    const size_t frame_px = (size_t)dst_w * dst_h;
+    const bool scaled = (dst_w != src_w) || (dst_h != src_h);
+
+    // Convert RGB888 -> RGB565 (optionally nearest-neighbour upscale)
+    if (!scaled) {
+        const uint8_t *src = rgb888_data;
+        for (size_t i = 0; i < frame_px; ++i, src += 3) {
+            dst[i] = rgb888_to_565_be(src);
+        }
+    } else {
+        int prev_sy = -1;
+        for (int y = 0; y < dst_h; ++y) {
+            uint16_t *dst_row = dst + (size_t)y * dst_w;
+            const int sy = (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h);
+            if (sy == prev_sy) {
+                // Duplicate line: reuse the row converted just above
+                memcpy(dst_row, dst_row - dst_w, (size_t)dst_w * sizeof(uint16_t));
+                continue;
+            }
+            const uint8_t *src_row = rgb888_data + (size_t)sy * src_w * 3;
+            for (int x = 0; x < dst_w; ++x) {
+                dst_row[x] = rgb888_to_565_be(src_row + s_xmap[x] * 3);
+            }
+            prev_sy = sy;
+        }
+    }
+    queue_frame(dst_x, dst_y, dst_w, dst_h, dst);
+}
+
+void st7789_draw_rgb565_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
+                               int src_w, int src_h, const uint16_t *rgb565_data)
+{
+    uint16_t *dst = begin_frame(dst_w, dst_h, src_w, src_h, rgb565_data);
+    if (!dst) return;
+    const bool scaled = (dst_w != src_w) || (dst_h != src_h);
+
+    // Byte-swap native RGB565 for the big-endian SPI bus (optionally upscale)
+    int prev_sy = -1;
+    for (int y = 0; y < dst_h; ++y) {
+        uint16_t *dst_row = dst + (size_t)y * dst_w;
+        const int sy = scaled ? (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h) : y;
+        if (sy == prev_sy) {
+            memcpy(dst_row, dst_row - dst_w, (size_t)dst_w * sizeof(uint16_t));
+            continue;
+        }
+        const uint16_t *src_row = rgb565_data + (size_t)sy * src_w;
+        if (!scaled) {
+            for (int x = 0; x < dst_w; ++x) dst_row[x] = (uint16_t)((src_row[x] >> 8) | (src_row[x] << 8));
+        } else {
+            for (int x = 0; x < dst_w; ++x) {
+                const uint16_t c = src_row[s_xmap[x]];
+                dst_row[x] = (uint16_t)((c >> 8) | (c << 8));
+            }
+        }
+        prev_sy = sy;
+    }
+    queue_frame(dst_x, dst_y, dst_w, dst_h, dst);
 }
 
 void st7789_draw_rgb888_buffer(int dst_x, int dst_y, int w, int h, const uint8_t *rgb888_data)

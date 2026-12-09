@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace esr {
 
@@ -76,6 +77,20 @@ inline int32_t to_depth_fixed(float v) {
     if (s > 2147450880.0f) return 2147450880;
     if (s < 0.0f) return 0;
     return static_cast<int32_t>(std::floor(s + 0.5f));
+}
+
+/**
+ * Depth at the AABB origin for the span walkers. The origin is often outside
+ * the triangle, where the extrapolated depth can leave [0, 1]; clamping it
+ * would shift the depth of every pixel. Instead the value is kept modulo 2^32
+ * (the walkers accumulate in uint32_t), so inside the triangle it is exact.
+ * Equal to to_depth_fixed() whenever the value is in range.
+ */
+inline int32_t to_depth_fixed_wrap(float v) {
+    const float s = v * DEPTH_SCALE;
+    if (!(s > -9.0e18f && s < 9.0e18f)) return to_depth_fixed(v); // NaN / absurd: clamp
+    const int64_t i = static_cast<int64_t>(std::floor(s + 0.5f));
+    return static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(i)));
 }
 
 inline int32_t to_depth_gradient_fixed(float v) {
@@ -179,6 +194,40 @@ inline uint8_t unit_to_u8(float v) {
  *               false -> varyings[0..2] are RGB in [0, 1], written directly.
  */
 /**
+ * Pixel store for the two framebuffer formats (chosen at compile time so the
+ * inner loops stay branch-free). RGB565 is stored as a native uint16_t with
+ * the same truncating pack the ST7789 driver uses for RGB888 frames, so an
+ * RGB565 render equals an RGB888 render converted for the display.
+ */
+template <bool P565>
+struct PixelWriter;
+
+template <>
+struct PixelWriter<false> {
+    static constexpr int BPP = 3;
+    static inline void rgb(uint8_t* p, uint8_t r, uint8_t g, uint8_t b) {
+        p[0] = r;
+        p[1] = g;
+        p[2] = b;
+    }
+    static inline void c565(uint8_t* p, uint16_t c) {
+        p[0] = esr_rgb565_r(c);
+        p[1] = esr_rgb565_g(c);
+        p[2] = esr_rgb565_b(c);
+    }
+};
+
+template <>
+struct PixelWriter<true> {
+    static constexpr int BPP = 2;
+    static inline void rgb(uint8_t* p, uint8_t r, uint8_t g, uint8_t b) {
+        const uint16_t v = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        memcpy(p, &v, sizeof(v));
+    }
+    static inline void c565(uint8_t* p, uint16_t c) { memcpy(p, &c, sizeof(c)); }
+};
+
+/**
  * Covered pixel span of one row: the k in [0, n) with w_i + k * s_i >= 0 for
  * all three edges (the exact per-pixel coverage test, solved with integer
  * math). The triangle is convex, so the covered set is one interval.
@@ -210,7 +259,7 @@ inline bool row_span(const T w[3], const T s[3], int n, int& k0, int& k1) {
     return lo <= hi;
 }
 
-template <typename T, bool HasDepth, bool Perspective, bool UseShader>
+template <typename T, bool HasDepth, bool Perspective, bool UseShader, bool P565>
 int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                 const Edge e[3], const VaryingSetup& v_setup, const DepthSetup& d,
                 PixelShader pixel_shader, const void* uniforms) {
@@ -236,8 +285,9 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
     }
     float row_q = v_setup.q;
 
-    const int pitch = fb.width * 3;
-    uint8_t* row_ptr = fb.color + (static_cast<long>(miny) * fb.width + minx) * 3;
+    using PW = PixelWriter<P565>;
+    const int pitch = fb.width * PW::BPP;
+    uint8_t* row_ptr = fb.color + (static_cast<long>(miny) * fb.width + minx) * PW::BPP;
 
     uint16_t* depth_row_ptr = nullptr;
     int depth_pitch = 0;
@@ -251,10 +301,13 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
     const T sx[3] = {sx0, sx1, sx2};
     const int n = maxx - minx + 1;
 
+    RowBands bands(fb, miny);
     for (int y = miny; y <= maxy; ++y) {
         const T wrow[3] = {row0, row1, row2};
         int k0 = 0, k1 = -1;
-        if (!row_span<T, U>(wrow, sx, n, k0, k1)) {
+        const bool own = bands.owned();
+        bands.next();
+        if (!own || !row_span<T, U>(wrow, sx, n, k0, k1)) {
             k0 = 0; // empty row: no pixel is visited
             k1 = -1;
         }
@@ -278,7 +331,7 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
             }
         }
         uint32_t z = row_z + static_cast<uint32_t>(k0) * static_cast<uint32_t>(d.dzdx);
-        uint8_t* p = row_ptr + k0 * 3;
+        uint8_t* p = row_ptr + k0 * PW::BPP;
         uint16_t* dp = depth_row_ptr ? depth_row_ptr + k0 : nullptr;
 
         for (int x = k0; x <= k1; ++x) {
@@ -306,13 +359,9 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                     }
                     if constexpr (UseShader) {
                         uint16_t col565 = pixel_shader(frag, uniforms);
-                        p[0] = esr_rgb565_r(col565);
-                        p[1] = esr_rgb565_g(col565);
-                        p[2] = esr_rgb565_b(col565);
+                        PW::c565(p, col565);
                     } else {
-                        p[0] = unit_to_u8(frag[0]);
-                        p[1] = unit_to_u8(frag[1]);
-                        p[2] = unit_to_u8(frag[2]);
+                        PW::rgb(p, unit_to_u8(frag[0]), unit_to_u8(frag[1]), unit_to_u8(frag[2]));
                     }
                     ++written;
                 }
@@ -328,7 +377,7 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                 z += static_cast<uint32_t>(d.dzdx);
                 ++dp;
             }
-            p += 3;
+            p += PW::BPP;
         }
 
         row0 += sy0; row1 += sy1; row2 += sy2;
@@ -359,7 +408,7 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
  * extrapolated 16.15 / 8.16 values may exceed int32, wrapping is well defined
  * and the values are back in range inside the triangle.
  */
-template <typename T, bool HasDepth, bool ConstColor, bool DepthLess>
+template <typename T, bool HasDepth, bool ConstColor, bool DepthLess, bool P565, bool Stripes>
 int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3],
                const ColorSetup& c, const DepthSetup& d) {
     using U = typename std::make_unsigned<T>::type;
@@ -377,8 +426,9 @@ int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Ed
                    dbdx = static_cast<uint32_t>(c.dbdx), dzdx = static_cast<uint32_t>(d.dzdx);
 
     const int n = maxx - minx + 1;
-    const int pitch = fb.width * 3;
-    uint8_t* row_ptr = fb.color + (static_cast<long>(miny) * fb.width + minx) * 3;
+    using PW = PixelWriter<P565>;
+    const int pitch = fb.width * PW::BPP;
+    uint8_t* row_ptr = fb.color + (static_cast<long>(miny) * fb.width + minx) * PW::BPP;
     uint16_t* depth_row_ptr = nullptr;
     int depth_pitch = 0;
     if constexpr (HasDepth) {
@@ -389,12 +439,42 @@ int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Ed
     // Constant color: convert once.
     const uint8_t cr = to_u8(c.r), cg = to_u8(c.g), cb = to_u8(c.b);
 
+    // Multi-core row range: start at the first owned row and stop after the
+    // last one. Every accumulator is an integer stepped by a constant per row,
+    // so jumping k rows (wrapping arithmetic) gives exactly the stepped values.
+    int y_first = miny, y_last = maxy;
+    if (fb.banded) {
+        if (y_first < fb.row_lo) y_first = fb.row_lo;
+        if (y_last > fb.row_hi - 1) y_last = fb.row_hi - 1;
+        const uint32_t k = static_cast<uint32_t>(y_first > miny ? y_first - miny : 0);
+        if (k > 0) {
+            for (int i = 0; i < 3; ++i)
+                row[i] = static_cast<T>(static_cast<U>(row[i]) + static_cast<U>(sy[i]) * static_cast<U>(k));
+            if constexpr (!ConstColor) {
+                row_r += static_cast<uint32_t>(c.drdy) * k;
+                row_g += static_cast<uint32_t>(c.dgdy) * k;
+                row_b += static_cast<uint32_t>(c.dbdy) * k;
+            }
+            row_ptr += static_cast<long>(pitch) * k;
+            if constexpr (HasDepth) {
+                row_z += static_cast<uint32_t>(d.dzdy) * k;
+                depth_row_ptr += static_cast<long>(depth_pitch) * k;
+            }
+        }
+    }
+
     int written = 0;
-    for (int y = miny; y <= maxy; ++y) {
+    RowBands bands(fb, y_first); // only consulted for stripes
+    for (int y = y_first; y <= y_last; ++y) {
         int k0, k1;
-        if (row_span<T, U>(row, sx, n, k0, k1)) {
+        bool own = true;
+        if constexpr (Stripes) {
+            own = bands.owned();
+            bands.next();
+        }
+        if (own && row_span<T, U>(row, sx, n, k0, k1)) {
             const uint32_t k = static_cast<uint32_t>(k0);
-            uint8_t* p = row_ptr + k0 * 3;
+            uint8_t* p = row_ptr + k0 * PW::BPP;
             uint16_t* dp = nullptr;
             uint32_t z = 0;
             if constexpr (HasDepth) {
@@ -418,13 +498,10 @@ int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Ed
                 }
                 if (pass) {
                     if constexpr (ConstColor) {
-                        p[0] = cr;
-                        p[1] = cg;
-                        p[2] = cb;
+                        PW::rgb(p, cr, cg, cb);
                     } else {
-                        p[0] = to_u8(static_cast<int32_t>(r));
-                        p[1] = to_u8(static_cast<int32_t>(g));
-                        p[2] = to_u8(static_cast<int32_t>(b));
+                        PW::rgb(p, to_u8(static_cast<int32_t>(r)), to_u8(static_cast<int32_t>(g)),
+                                to_u8(static_cast<int32_t>(b)));
                     }
                     ++written;
                 }
@@ -433,7 +510,7 @@ int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Ed
                     g += dgdx;
                     b += dbdx;
                 }
-                p += 3;
+                p += PW::BPP;
             }
         }
         row[0] += sy[0];
@@ -454,33 +531,41 @@ int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Ed
 }
 
 /** Walk the AABB. T is int32_t (fast path) or int64_t (huge triangles). */
-template <typename T, bool HasDepth>
+template <typename T, bool HasDepth, bool P565>
 int walk(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3],
          const ColorSetup& c, const DepthSetup& d) {
     const bool const_color = (c.drdx | c.dgdx | c.dbdx | c.drdy | c.dgdy | c.dbdy) == 0;
     const bool less = !HasDepth || d.func == DepthFunc::Less;
-    if (const_color) {
-        return less ? walk_spans<T, HasDepth, true, true>(fb, minx, miny, maxx, maxy, e, c, d)
-                    : walk_spans<T, HasDepth, true, false>(fb, minx, miny, maxx, maxy, e, c, d);
+    if (fb.band_count > 1) { // row stripes: per-row ownership test
+        if (const_color) {
+            return less ? walk_spans<T, HasDepth, true, true, P565, true>(fb, minx, miny, maxx, maxy, e, c, d)
+                        : walk_spans<T, HasDepth, true, false, P565, true>(fb, minx, miny, maxx, maxy, e, c, d);
+        }
+        return less ? walk_spans<T, HasDepth, false, true, P565, true>(fb, minx, miny, maxx, maxy, e, c, d)
+                    : walk_spans<T, HasDepth, false, false, P565, true>(fb, minx, miny, maxx, maxy, e, c, d);
     }
-    return less ? walk_spans<T, HasDepth, false, true>(fb, minx, miny, maxx, maxy, e, c, d)
-                : walk_spans<T, HasDepth, false, false>(fb, minx, miny, maxx, maxy, e, c, d);
+    if (const_color) {
+        return less ? walk_spans<T, HasDepth, true, true, P565, false>(fb, minx, miny, maxx, maxy, e, c, d)
+                    : walk_spans<T, HasDepth, true, false, P565, false>(fb, minx, miny, maxx, maxy, e, c, d);
+    }
+    return less ? walk_spans<T, HasDepth, false, true, P565, false>(fb, minx, miny, maxx, maxy, e, c, d)
+                : walk_spans<T, HasDepth, false, false, P565, false>(fb, minx, miny, maxx, maxy, e, c, d);
 }
 
 /** Instantiate walk_shader for the runtime (fits_32, has_depth) combination. */
-template <bool Perspective, bool UseShader>
+template <bool Perspective, bool UseShader, bool P565>
 int dispatch_walk_shader(bool fits_32, bool has_depth,
                          Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                          const Edge e[3], const VaryingSetup& v, const DepthSetup& d,
                          PixelShader ps, const void* uniforms) {
     if (has_depth) {
         return fits_32
-            ? walk_shader<int32_t, true, Perspective, UseShader>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms)
-            : walk_shader<int64_t, true, Perspective, UseShader>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms);
+            ? walk_shader<int32_t, true, Perspective, UseShader, P565>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms)
+            : walk_shader<int64_t, true, Perspective, UseShader, P565>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms);
     }
     return fits_32
-        ? walk_shader<int32_t, false, Perspective, UseShader>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms)
-        : walk_shader<int64_t, false, Perspective, UseShader>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms);
+        ? walk_shader<int32_t, false, Perspective, UseShader, P565>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms)
+        : walk_shader<int64_t, false, Perspective, UseShader, P565>(fb, minx, miny, maxx, maxy, e, v, d, ps, uniforms);
 }
 
 /** True if inv_w is usable for perspective-correct interpolation (finite, > 0). */
@@ -498,6 +583,11 @@ int rasterize_line(const ScreenVertex& v0,
                    PixelShader pixel_shader,
                    const void* uniforms,
                    InterpMode interp_mode) {
+    const bool is565 = (fb.format == PixelFormat::RGB565);
+    auto put_rgb = [is565](uint8_t* p, uint8_t r, uint8_t g, uint8_t b) {
+        if (is565) PixelWriter<true>::rgb(p, r, g, b);
+        else PixelWriter<false>::rgb(p, r, g, b);
+    };
     if (fb.color == nullptr || fb.width <= 0 || fb.height <= 0) {
         return 0;
     }
@@ -570,7 +660,7 @@ int rasterize_line(const ScreenVertex& v0,
                             db->width == fb.width && db->height == fb.height);
 
     while (true) {
-        if (x0 >= 0 && x0 < fb.width && y0 >= 0 && y0 < fb.height) {
+        if (x0 >= 0 && x0 < fb.width && y0 >= 0 && y0 < fb.height && fb_row_owned(fb, y0)) {
             bool pass = true;
             if (has_depth) {
                 uint16_t frag_z = to_u16_depth(z);
@@ -583,24 +673,21 @@ int rasterize_line(const ScreenVertex& v0,
             }
 
             if (pass) {
-                uint8_t* p = fb.color + (y0 * fb.width + x0) * 3;
+                uint8_t* p = fb.color + (y0 * fb.width + x0) * (is565 ? 2 : 3);
                 const float w = persp ? 1.0f / cur_q : 1.0f;
                 for (uint8_t k = 0; k < var_count; ++k) {
                     cur_v[k] = cur_a[3 + k] * w;
                 }
                 if (persp && pixel_shader == nullptr) {
-                    p[0] = unit_to_u8(cur_a[0] * w);
-                    p[1] = unit_to_u8(cur_a[1] * w);
-                    p[2] = unit_to_u8(cur_a[2] * w);
+                    put_rgb(p, unit_to_u8(cur_a[0] * w), unit_to_u8(cur_a[1] * w),
+                            unit_to_u8(cur_a[2] * w));
                 } else if (pixel_shader != nullptr) {
                     uint16_t col565 = pixel_shader(cur_v, uniforms);
-                    p[0] = esr_rgb565_r(col565);
-                    p[1] = esr_rgb565_g(col565);
-                    p[2] = esr_rgb565_b(col565);
+                    if (is565) PixelWriter<true>::c565(p, col565);
+                    else PixelWriter<false>::c565(p, col565);
                 } else {
-                    p[0] = to_u8(static_cast<int32_t>(r));
-                    p[1] = to_u8(static_cast<int32_t>(g));
-                    p[2] = to_u8(static_cast<int32_t>(b));
+                    put_rgb(p, to_u8(static_cast<int32_t>(r)), to_u8(static_cast<int32_t>(g)),
+                            to_u8(static_cast<int32_t>(b)));
                 }
                 ++written;
             }
@@ -631,7 +718,9 @@ int rasterize_line(const ScreenVertex& v0,
     return written;
 }
 
-int rasterize_triangle(const ScreenTriangle& tri,
+namespace {
+template <bool P565>
+int rasterize_triangle_impl(const ScreenTriangle& tri,
                        Framebuffer& fb,
                        DepthBuffer* db,
                        DepthFunc depth_func,
@@ -716,8 +805,8 @@ int rasterize_triangle(const ScreenTriangle& tri,
     if (miny < 0) miny = 0;
     if (maxx > fb.width - 1) maxx = fb.width - 1;
     if (maxy > fb.height - 1) maxy = fb.height - 1;
-    if (minx > maxx || miny > maxy) {
-        return 0; // Off-screen or covers no pixel center.
+    if (minx > maxx || miny > maxy || !fb_any_row_owned(fb, miny, maxy)) {
+        return 0; // Off-screen, covers no pixel center, or only other cores' rows.
     }
 
     // 4. Edge functions at the first pixel center. Edge i is opposite vertex i,
@@ -752,7 +841,7 @@ int rasterize_triangle(const ScreenTriangle& tri,
         const float z0 = w0 * Z[0] + w1 * Z[1] + w2 * Z[2];
         const float dz_dx = dx0 * Z[0] + dx1 * Z[1] + dx2 * Z[2];
         const float dz_dy = dy0 * Z[0] + dy1 * Z[1] + dy2 * Z[2];
-        d.z = to_depth_fixed(z0);
+        d.z = to_depth_fixed_wrap(z0);
         d.dzdx = to_depth_gradient_fixed(dz_dx);
         d.dzdy = to_depth_gradient_fixed(dz_dy);
     }
@@ -784,7 +873,7 @@ int rasterize_triangle(const ScreenTriangle& tri,
             for (uint8_t k = 0; k < v_setup.count; ++k) {
                 v_setup.start[k] = tri.v[0].varyings[k];
             }
-            return dispatch_walk_shader<false, true>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
+            return dispatch_walk_shader<false, true, P565>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
                                                      e, v_setup, d, pixel_shader, uniforms);
         }
         ColorSetup c{};
@@ -792,11 +881,11 @@ int rasterize_triangle(const ScreenTriangle& tri,
         c.g = to_color_fixed(tri.v[0].color.y);
         c.b = to_color_fixed(tri.v[0].color.z);
         if (has_depth) {
-            return fits_32 ? walk<int32_t, true>(fb, minx, miny, maxx, maxy, e, c, d)
-                           : walk<int64_t, true>(fb, minx, miny, maxx, maxy, e, c, d);
+            return fits_32 ? walk<int32_t, true, P565>(fb, minx, miny, maxx, maxy, e, c, d)
+                           : walk<int64_t, true, P565>(fb, minx, miny, maxx, maxy, e, c, d);
         }
-        return fits_32 ? walk<int32_t, false>(fb, minx, miny, maxx, maxy, e, c, d)
-                       : walk<int64_t, false>(fb, minx, miny, maxx, maxy, e, c, d);
+        return fits_32 ? walk<int32_t, false, P565>(fb, minx, miny, maxx, maxy, e, c, d)
+                       : walk<int64_t, false, P565>(fb, minx, miny, maxx, maxy, e, c, d);
     }
 
     // ---- 7b. Perspective-correct: step A/w and 1/w, divide per pixel. -----
@@ -829,10 +918,10 @@ int rasterize_triangle(const ScreenTriangle& tri,
         v_setup.dqdy = dy0 * Q[0] + dy1 * Q[1] + dy2 * Q[2];
 
         if (use_shader) {
-            return dispatch_walk_shader<true, true>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
+            return dispatch_walk_shader<true, true, P565>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
                                                     e, v_setup, d, pixel_shader, uniforms);
         }
-        return dispatch_walk_shader<true, false>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
+        return dispatch_walk_shader<true, false, P565>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
                                                  e, v_setup, d, nullptr, nullptr);
     }
 
@@ -848,7 +937,7 @@ int rasterize_triangle(const ScreenTriangle& tri,
             v_setup.dvdx[k]  = dx0 * val0 + dx1 * val1 + dx2 * val2;
             v_setup.dvdy[k]  = dy0 * val0 + dy1 * val1 + dy2 * val2;
         }
-        return dispatch_walk_shader<false, true>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
+        return dispatch_walk_shader<false, true, P565>(fits_32, has_depth, fb, minx, miny, maxx, maxy,
                                                  e, v_setup, d, pixel_shader, uniforms);
     }
 
@@ -866,14 +955,29 @@ int rasterize_triangle(const ScreenTriangle& tri,
 
     if (has_depth) {
         if (fits_32) {
-            return walk<int32_t, true>(fb, minx, miny, maxx, maxy, e, c, d);
+            return walk<int32_t, true, P565>(fb, minx, miny, maxx, maxy, e, c, d);
         }
-        return walk<int64_t, true>(fb, minx, miny, maxx, maxy, e, c, d);
+        return walk<int64_t, true, P565>(fb, minx, miny, maxx, maxy, e, c, d);
     }
     if (fits_32) {
-        return walk<int32_t, false>(fb, minx, miny, maxx, maxy, e, c, d);
+        return walk<int32_t, false, P565>(fb, minx, miny, maxx, maxy, e, c, d);
     }
-    return walk<int64_t, false>(fb, minx, miny, maxx, maxy, e, c, d);
+    return walk<int64_t, false, P565>(fb, minx, miny, maxx, maxy, e, c, d);
+}
+} // namespace
+
+int rasterize_triangle(const ScreenTriangle& tri,
+                       Framebuffer& fb,
+                       DepthBuffer* db,
+                       DepthFunc depth_func,
+                       PolygonMode polygon_mode,
+                       PixelShader pixel_shader,
+                       const void* uniforms,
+                       InterpMode interp_mode) {
+    if (fb.format == PixelFormat::RGB565) {
+        return rasterize_triangle_impl<true>(tri, fb, db, depth_func, polygon_mode, pixel_shader, uniforms, interp_mode);
+    }
+    return rasterize_triangle_impl<false>(tri, fb, db, depth_func, polygon_mode, pixel_shader, uniforms, interp_mode);
 }
 
 } // namespace esr

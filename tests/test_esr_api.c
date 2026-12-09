@@ -331,6 +331,208 @@ static void test_viewport(void) {
     CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
 }
 
+/* Every kind of draw the C API offers, used to compare the two pixel formats. */
+static void render_mixed_scene(void) {
+    static const uint16_t quad_idx[6] = {0, 1, 2, 0, 2, 3};
+    esr_vertex_t v[4];
+    my_vertex_t sv[3];
+    my_uniforms_t uni;
+    esr_light_t light;
+    esr_mat4_t proj, view, model, vm, mvp;
+    const esr_vec3_t eye = {0.3f, 0.4f, 2.2f}, at = {0, 0, 0}, up = {0, 1, 0};
+
+    esr_clear_color(12, 34, 56);
+    esr_clear_depth(1.0f);
+
+    /* Lit, perspective-correct, depth-tested quad pair. */
+    proj = esr_mat4_perspective(1.0f, (float)W / H, 0.1f, 50.0f);
+    view = esr_mat4_look_at(eye, at, up);
+    model = esr_mat4_rotate_y(0.6f);
+    vm = esr_mat4_mul(&view, &model);
+    mvp = esr_mat4_mul(&proj, &vm);
+    esr_set_model(&model);
+    esr_set_mvp(&mvp);
+    light.direction.x = -0.3f; light.direction.y = 0.8f; light.direction.z = 0.5f;
+    light.diffuse.x = light.diffuse.y = light.diffuse.z = 0.9f;
+    light.ambient.x = light.ambient.y = light.ambient.z = 0.2f;
+    esr_set_light(&light);
+    esr_set_interp_mode(ESR_INTERP_PERSPECTIVE);
+    v[0] = make_vertex(-1.0f, -0.7f,  0.6f, 1.0f, 0.2f, 0.1f);
+    v[1] = make_vertex( 1.0f, -0.7f,  0.6f, 0.1f, 1.0f, 0.3f);
+    v[2] = make_vertex( 0.9f,  0.8f, -0.5f, 0.2f, 0.3f, 1.0f);
+    v[3] = make_vertex(-0.9f,  0.8f, -0.5f, 0.9f, 0.9f, 0.1f);
+    esr_bind_vertex_buffer(v, 4, sizeof(esr_vertex_t));
+    CHECK(esr_draw_indexed(quad_idx, 6) > 0);
+
+    /* Screen-space gouraud + flat + wireframe, overlapping the quad. */
+    esr_set_light(NULL);
+    esr_set_interp_mode(ESR_INTERP_SCREEN_SPACE);
+    set_solid_tri(-0.2f, 0.3f, 0.6f, 0.9f);
+    g_tri[1].color.x = 1.0f;
+    esr_bind_vertex_buffer(g_tri, 3, sizeof(esr_vertex_t));
+    vm = esr_mat4_identity();
+    esr_set_mvp(&vm);
+    esr_draw_indexed(CCW_IDX, 3);
+    esr_set_interp_mode(ESR_INTERP_FLAT);
+    esr_set_polygon_mode(ESR_POLYGON_WIREFRAME);
+    esr_draw_indexed(CCW_IDX, 3);
+    esr_set_polygon_mode(ESR_POLYGON_FILL);
+    esr_set_interp_mode(ESR_INTERP_PERSPECTIVE);
+
+    /* Custom shaders. */
+    memset(sv, 0, sizeof(sv));
+    sv[0].pos[0] = -1.0f; sv[0].pos[1] =  1.0f; sv[0].shade = 0.2f;
+    sv[1].pos[0] = -1.0f; sv[1].pos[1] = -1.0f; sv[1].shade = 1.0f;
+    sv[2].pos[0] =  0.0f; sv[2].pos[1] =  1.0f; sv[2].shade = 0.6f;
+    uni.scale = 0.9f;
+    uni.tint[0] = 1.0f; uni.tint[1] = 0.5f; uni.tint[2] = 0.25f;
+    uni.vs_calls = 0;
+    esr_bind_shaders(my_vs, my_ps, &uni);
+    esr_bind_vertex_buffer(sv, 3, sizeof(my_vertex_t));
+    esr_draw_indexed(CCW_IDX, 3);
+    esr_bind_shaders(NULL, NULL, NULL);
+}
+
+static void test_rgb565(void) {
+    static uint16_t c565[H][W];
+    static uint8_t  ref[H][W][3];
+    esr_config_t cfg;
+    int x, y, mismatches = 0, non_bg = 0;
+
+    /* Reference: RGB888 render. */
+    init_default();
+    render_mixed_scene();
+    memcpy(ref, g_color, sizeof(ref));
+
+    cfg.color_buffer = (uint8_t*)&c565[0][0];
+    cfg.depth_buffer = &g_depth[0][0];
+    cfg.width = W;
+    cfg.height = H;
+    CHECK(esr_init_ex(&cfg, ESR_FORMAT_RGB565) == ESR_OK);
+    render_mixed_scene();
+    CHECK(esr_get_error() == ESR_OK);
+
+    /* Same pixels, packed the way the display driver packs RGB888. */
+    for (y = 0; y < H; ++y)
+        for (x = 0; x < W; ++x) {
+            const uint8_t* p = ref[y][x];
+            const uint16_t want = (uint16_t)(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
+            if (c565[y][x] != want) ++mismatches;
+            if (p[0] != 12 || p[1] != 34 || p[2] != 56) ++non_bg;
+        }
+    CHECK(mismatches == 0);
+    CHECK(non_bg > W * H / 4); /* the scene really covered the target */
+
+    /* Clear: memset path (0x0000) and generic path; nothing past the buffer. */
+    esr_clear_color(0, 0, 0);
+    CHECK(c565[0][0] == 0 && c565[H - 1][W - 1] == 0);
+    esr_clear_color(255, 0, 0);
+    CHECK(c565[0][0] == 0xF800 && c565[H - 1][W - 1] == 0xF800);
+    esr_clear_color(0, 255, 255);
+    CHECK(c565[H / 2][W / 3] == 0x07FF);
+
+    /* Validation: unknown format, misaligned RGB565 buffer. */
+    CHECK(esr_init_ex(&cfg, (esr_pixel_format_t)7) == ESR_ERROR_INVALID_ARGUMENT);
+    cfg.color_buffer = (uint8_t*)&c565[0][0] + 1;
+    CHECK(esr_init_ex(&cfg, ESR_FORMAT_RGB565) == ESR_ERROR_INVALID_ARGUMENT);
+    cfg.color_buffer = &g_color[0][0][0] + 1; /* RGB888 has no alignment rule */
+    CHECK(esr_init_ex(&cfg, ESR_FORMAT_RGB888) == ESR_OK);
+    (void)esr_get_error();
+}
+
+/* Two contexts on the same buffers, each owning some rows, together render
+   exactly what one context renders (stripes, uneven stripes, a split range). */
+static void test_multi_context(void) {
+    static uint8_t ref[H][W][3];
+    esr_config_t cfg;
+    int layout;
+
+    init_default();
+    render_mixed_scene();
+    memcpy(ref, g_color, sizeof(ref));
+
+    cfg.color_buffer = &g_color[0][0][0];
+    cfg.depth_buffer = &g_depth[0][0];
+    cfg.width = W;
+    cfg.height = H;
+    for (layout = 0; layout < 4; ++layout) {
+        int slot;
+        memset(g_color, 0x5A, sizeof(g_color)); /* garbage: both clears must cover it */
+        for (slot = 0; slot < 2; ++slot) {
+            CHECK(esr_make_current(slot) == ESR_OK);
+            CHECK(esr_init(&cfg) == ESR_OK);
+            switch (layout) {
+            case 0: esr_set_row_bands(8, 2, slot); break;
+            case 1: esr_set_row_bands(5, 2, slot); break;   /* H is not a multiple */
+            case 2: esr_set_row_range(slot ? 19 : 0, slot ? H : 19); break;
+            default: /* range + stripes together */
+                esr_set_row_range(0, H);
+                esr_set_row_bands(1, 2, slot);
+                break;
+            }
+            render_mixed_scene();
+            CHECK(esr_get_error() == ESR_OK);
+        }
+        CHECK(memcmp(ref, g_color, sizeof(ref)) == 0);
+    }
+
+    /* One context's rows only: the other rows keep their old content. */
+    CHECK(esr_make_current(0) == ESR_OK);
+    memset(g_color, 0x5A, sizeof(g_color));
+    esr_set_row_bands(0, 1, 0); /* no stripes */
+    esr_set_row_range(0, 10);
+    esr_clear_color(1, 2, 3);
+    CHECK(g_color[9][5][0] == 1 && g_color[10][5][0] == 0x5A);
+
+    CHECK(esr_make_current(2) == ESR_ERROR_INVALID_ARGUMENT);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+    esr_set_row_range(10, 5);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+    esr_set_row_bands(8, 2, 2);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+    esr_make_current(1);
+    esr_shutdown();
+    esr_make_current(0);
+}
+
+static void test_far_plane(void) {
+    esr_mat4_t proj, view, mvp;
+    const esr_vec3_t eye = {0, 0, 0}, at = {0, 0, -1}, up = {0, 1, 0};
+    int x, left = 0, right = 0;
+
+    init_default();
+    proj = esr_mat4_perspective(1.2f, (float)W / H, 0.5f, 10.0f);
+    view = esr_mat4_look_at(eye, at, up);
+    mvp = esr_mat4_mul(&proj, &view);
+    esr_set_mvp(&mvp);
+
+    /* Completely beyond the far plane: nothing is drawn (it used to be drawn
+       with clamped depth). */
+    g_tri[0] = make_vertex( 0.0f,  3.0f, -20.0f, 1, 1, 1);
+    g_tri[1] = make_vertex(-4.0f, -3.0f, -20.0f, 1, 1, 1);
+    g_tri[2] = make_vertex( 4.0f, -3.0f, -20.0f, 1, 1, 1);
+    esr_bind_vertex_buffer(g_tri, 3, sizeof(esr_vertex_t));
+    CHECK(esr_draw_indexed(CCW_IDX, 3) == 0);
+    CHECK(count_non_bg(0) == 0);
+
+    /* Crossing it: only the part in front of the far plane (left side) is drawn. */
+    g_tri[0] = make_vertex(-3.0f,  2.0f,  -5.0f, 1, 1, 1);
+    g_tri[1] = make_vertex(-3.0f, -2.0f,  -5.0f, 1, 1, 1);
+    g_tri[2] = make_vertex( 6.0f,  0.0f, -15.0f, 1, 1, 1);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    for (x = 0; x < W; ++x) {
+        if (px(x, H / 2)[0]) {
+            if (x < W / 2) ++left;
+            else ++right;
+        }
+    }
+    CHECK(left > 0);
+    /* The center row's edge crosses z = -10 at x = 1.5, which projects to pixel
+       ~37; unclipped, the tip would reach pixel ~46. */
+    CHECK(W / 2 + right - 1 >= 34 && W / 2 + right - 1 <= 39);
+    CHECK(esr_get_error() == ESR_OK);
+}
+
 static void test_validation(void) {
     static const uint16_t bad_idx[6] = {0, 1, 2, 0, 1, 3};
     init_default();
@@ -511,6 +713,9 @@ int main(void) {
     test_validation();
     test_matrices();
     test_lighting();
+    test_rgb565();
+    test_multi_context();
+    test_far_plane();
     esr_shutdown();
 
     printf("test_esr_api: %d checks, %d failures\n", g_checks, g_failures);

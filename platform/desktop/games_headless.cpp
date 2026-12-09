@@ -6,7 +6,9 @@
  * 30 Hz step; a few frames are written as PPM screenshots and every frame is
  * checked for ESR errors. Used as a CI smoke test and for quick previews:
  *
- *   ./build_desktop/esr_games_headless [output_dir] [seconds_per_game]
+ *   ./build_desktop/esr_games_headless [output_dir] [seconds_per_game] [cores]
+ *
+ * cores = 2 renders on two threads (auto row split, see games_workers.hpp).
  *
  * Also prints the average CPU time per frame for each game on this machine.
  */
@@ -20,6 +22,7 @@
 
 #include "esr/esr.h"
 #include "game.h"
+#include "games_workers.hpp"
 
 static uint8_t  s_color[GAME_H][GAME_W][3];
 static uint16_t s_depth[GAME_H][GAME_W];
@@ -68,14 +71,24 @@ struct Run {
 int main(int argc, char** argv) {
     const char* out_dir = (argc > 1) ? argv[1] : "output/desktop/games";
     const float seconds = (argc > 2) ? (float)atof(argv[2]) : 20.0f;
+    const int cores = (argc > 3) ? atoi(argv[3]) : 1;
     mkdir("output", 0755);
     mkdir("output/desktop", 0755);
     mkdir(out_dir, 0755);
 
     const esr_config_t cfg = {&s_color[0][0][0], &s_depth[0][0], GAME_W, GAME_H};
-    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0])) {
+    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0], ESR_FORMAT_RGB888)) {
         fprintf(stderr, "init failed\n");
         return 1;
+    }
+    static GameWorkers workers;
+    if (cores > 1) {
+        if (!games_set_workers(cores, GAMES_SPLIT_AUTO, &cfg, ESR_FORMAT_RGB888)) {
+            fprintf(stderr, "games_set_workers(%d) failed\n", cores);
+            return 1;
+        }
+        workers.start(cores);
+        printf("rendering on %d threads\n", cores);
     }
 
     const Run runs[] = {
@@ -83,7 +96,7 @@ int main(int argc, char** argv) {
         {GAME_SUMO, true, "sumo_cpu"},     {GAME_SUMO, false, "sumo_2p"},
         {GAME_TANKS, true, "tanks_cpu"},   {GAME_TANKS, false, "tanks_2p"},
         {GAME_HOCKEY, true, "hockey_cpu"}, {GAME_HOCKEY, false, "hockey_2p"},
-        {GAME_DRONE, false, "drone"},
+        {GAME_DRONE, false, "drone"},       {GAME_REACTOR, false, "reactor"},
     };
     const float dt = 1.0f / 30.0f;
     const int frames = (int)(seconds / dt);
@@ -107,7 +120,7 @@ int main(int argc, char** argv) {
                 in.p[0].y = (fmodf(t, 1.0f) < 0.1f) ? -1.0f : 0.0f; // scroll the list
             }
             const double t0 = now_ms();
-            games_frame(&in, dt);
+            workers.frame(&in, dt);
             const double ms = now_ms() - t0;
             cpu_ms += ms;
             if (ms > worst_ms) worst_ms = ms;
@@ -142,7 +155,7 @@ int main(int argc, char** argv) {
     games_start(GAME_TANKS, true);
     game_input_t both = {};
     both.p[0].down = both.p[1].down = true;
-    for (int f = 0; f < 60 && games_current() != GAME_MENU; ++f) games_frame(&both, dt);
+    for (int f = 0; f < 60 && games_current() != GAME_MENU; ++f) workers.frame(&both, dt);
     if (games_current() != GAME_MENU) {
         fprintf(stderr, "exit gesture did not return to the menu\n");
         ++failures;

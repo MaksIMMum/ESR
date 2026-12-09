@@ -225,6 +225,39 @@ static void test_clip_two_vertices_behind() {
  * Fly the camera towards and through a triangle. Every produced vertex must be
  * finite, in front of the camera (inv_w > 0) and inside the depth range.
  */
+static float far_dist(const ClipVertex& v) { return v.position.w - v.position.z; }
+
+static void test_clip_near_far() {
+    ClipTriangle out[ESR_MAX_CLIPPED_TRIANGLES];
+
+    // Inside both planes: identical to the near-only clipper.
+    ClipTriangle in = {{cv(0, 1, 0, 1, RED), cv(-1, -1, 0, 1, GREEN), cv(1, -1, 0, 1, BLUE)}};
+    CHECK(clip_triangle_near_far(in, out) == 1);
+    for (int i = 0; i < 3; ++i) CHECK(vec4_eq(out[0].v[i].position, in.v[i].position));
+
+    // Completely beyond the far plane (z > w).
+    ClipTriangle far = {{cv(0, 1, 3, 1, RED), cv(-1, -1, 2, 1, GREEN), cv(1, -1, 5, 1, BLUE)}};
+    CHECK(clip_triangle_near_far(far, out) == 0);
+
+    // v0 behind near (z=-2), v1 beyond far (z=2), v2 inside: cut by both planes.
+    ClipTriangle both = {{cv(0, 1, -2, 1, RED), cv(-1, -1, 2, 1, GREEN), cv(1, -1, 0, 1, BLUE)}};
+    const int n = clip_triangle_near_far(both, out);
+    CHECK(n >= 2 && n <= ESR_MAX_CLIPPED_TRIANGLES);
+    int on_near = 0, on_far = 0;
+    for (int t = 0; t < n; ++t) {
+        for (int i = 0; i < 3; ++i) {
+            const ClipVertex& v = out[t].v[i];
+            CHECK(near_dist(v) >= -EPS);
+            CHECK(far_dist(v) >= -EPS);
+            if (feq(near_dist(v), 0.0f)) ++on_near;
+            if (feq(far_dist(v), 0.0f)) ++on_far;
+        }
+        CHECK(ndc_signed_area(out[t]) * ndc_signed_area(both) > 0.0f); // winding kept
+    }
+    CHECK(on_near >= 2);
+    CHECK(on_far >= 2);
+}
+
 static void test_camera_fly_through() {
     Vertex3D v0 = {{ 0.0f,  1.0f, 0.0f}, RED};
     Vertex3D v1 = {{-1.0f, -1.0f, 0.0f}, GREEN};
@@ -271,6 +304,7 @@ int main() {
     test_clip_all_behind();
     test_clip_one_vertex_behind();
     test_clip_two_vertices_behind();
+    test_clip_near_far();
     test_camera_fly_through();
 
     printf("ESR Pipeline tests completed: %d checks, %d failed.\n", g_checks, g_failures);

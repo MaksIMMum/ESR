@@ -105,6 +105,52 @@ int clip_triangle_near(const ClipTriangle& in, ClipTriangle out[ESR_MAX_CLIPPED_
     return count;
 }
 
+/** Signed distance to the far plane in clip space: >= 0 means in front of it. */
+static inline float far_plane_distance(const ClipVertex& v) {
+    return v.position.w - v.position.z;
+}
+
+int clip_triangle_near_far(const ClipTriangle& in, ClipTriangle out[ESR_MAX_CLIPPED_TRIANGLES]) {
+    bool far_ok = true, any_far_in = false;
+    for (int i = 0; i < 3; ++i) {
+        const bool inside = far_plane_distance(in.v[i]) >= 0.0f;
+        far_ok = far_ok && inside;
+        any_far_in = any_far_in || inside;
+    }
+    if (!any_far_in) return 0; // completely beyond the far plane
+    if (far_ok) return clip_triangle_near(in, out); // the common case: near plane only
+
+    // Near plane first (same polygon as clip_triangle_near), then the far plane.
+    ClipVertex poly[5], tmp[5];
+    int n = 0;
+    {
+        float d[3];
+        for (int i = 0; i < 3; ++i) d[i] = near_plane_distance(in.v[i]);
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            const bool a_in = d[i] >= 0.0f, b_in = d[j] >= 0.0f;
+            if (a_in) tmp[n++] = in.v[i];
+            if (a_in != b_in) tmp[n++] = lerp_clip_vertex(in.v[i], in.v[j], d[i] / (d[i] - d[j]));
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        const int j = (i + 1) % n;
+        const float di = far_plane_distance(tmp[i]), dj = far_plane_distance(tmp[j]);
+        const bool a_in = di >= 0.0f, b_in = dj >= 0.0f;
+        if (a_in) poly[m++] = tmp[i];
+        if (a_in != b_in) poly[m++] = lerp_clip_vertex(tmp[i], tmp[j], di / (di - dj));
+    }
+    int count = 0;
+    for (int k = 1; k + 1 < m && count < ESR_MAX_CLIPPED_TRIANGLES; ++k) {
+        out[count].v[0] = poly[0];
+        out[count].v[1] = poly[k];
+        out[count].v[2] = poly[k + 1];
+        ++count;
+    }
+    return count;
+}
+
 /* ------------------------------------------------------------------ */
 /* Viewport                                                             */
 /* ------------------------------------------------------------------ */
@@ -170,10 +216,19 @@ int process_triangle(const void* v0,
 bool clip_triangle_early_reject(const ClipTriangle& tri,
                                 const Viewport& vp,
                                 CullMode cull_mode,
-                                WindingOrder front_face) {
+                                WindingOrder front_face,
+                                float* screen_y_range) {
+    if (screen_y_range) {
+        screen_y_range[0] = -INFINITY;
+        screen_y_range[1] = INFINITY;
+    }
+    int beyond_far = 0;
     for (int i = 0; i < 3; ++i) {
         if (!(near_plane_distance(tri.v[i]) >= 0.0f)) return false; // needs clipping
+        if (!(far_plane_distance(tri.v[i]) >= 0.0f)) ++beyond_far;
     }
+    if (beyond_far == 3) return true; // completely beyond the far plane
+    if (beyond_far > 0) return false; // needs far clipping
     ScreenVertex s[3];
     for (int i = 0; i < 3; ++i) {
         Vec3 ndc;
@@ -181,8 +236,45 @@ bool clip_triangle_early_reject(const ClipTriangle& tri,
         if (!perspective_divide(tri.v[i], ndc, inv_w)) return true; // dropped
         s[i] = viewport_transform(ndc, inv_w, tri.v[i].color, vp, nullptr, 0);
     }
+    if (screen_y_range) {
+        screen_y_range[0] = fminf(s[0].y, fminf(s[1].y, s[2].y));
+        screen_y_range[1] = fmaxf(s[0].y, fmaxf(s[1].y, s[2].y));
+    }
     if (cull_mode == CullMode::None) return false;
     return is_triangle_culled(screen_triangle_signed_area(s[0], s[1], s[2]), cull_mode, front_face);
+}
+
+/** Steps 3-5 for one clipped triangle: divide, viewport, cull. Returns 0 or 1. */
+static int project_and_cull(const ClipTriangle& tri, const Viewport& vp, ScreenTriangle* out,
+                            CullMode cull_mode, WindingOrder front_face) {
+    ScreenTriangle screen_tri;
+    bool ok = true;
+
+    for (int i = 0; i < 3 && ok; ++i) {
+        // 3. Perspective division (Clip Space -> NDC)
+        Vec3 ndc;
+        float inv_w = 1.0f;
+        ok = perspective_divide(tri.v[i], ndc, inv_w);
+
+        // 4. Viewport transformation (NDC -> Framebuffer Pixels)
+        if (ok) {
+            screen_tri.v[i] = viewport_transform(ndc, inv_w, tri.v[i].color, vp,
+                                                 tri.v[i].varyings, tri.v[i].varying_count);
+        }
+    }
+
+    if (ok) {
+        // 5. Backface / Frontface culling (screen space 2D cross product)
+        if (cull_mode != CullMode::None) {
+            const float area = screen_triangle_signed_area(screen_tri.v[0], screen_tri.v[1], screen_tri.v[2]);
+            if (is_triangle_culled(area, cull_mode, front_face)) {
+                return 0; // Culled before rasterization!
+            }
+        }
+        *out = screen_tri;
+        return 1;
+    }
+    return 0;
 }
 
 int process_clip_triangle(ClipTriangle& clip_tri,
@@ -204,42 +296,25 @@ int process_clip_triangle(ClipTriangle& clip_tri,
         }
     }
 
-    // 2. Near-plane clipping (Clip Space, before any division).
+    // 2. Near/far-plane clipping (Clip Space, before any division).
     //    Attributes are lerped linearly in clip space, which is correct for
     //    perspective-correct interpolation (it happens before the divide).
+    //    Fast path: a triangle completely between the near and far planes (almost
+    //    all of them) is used in place, without the clipper and its copies.
+    bool inside = true;
+    for (int i = 0; i < 3; ++i) {
+        inside = inside && near_plane_distance(clip_tri.v[i]) >= 0.0f &&
+                 far_plane_distance(clip_tri.v[i]) >= 0.0f;
+    }
+    if (inside) {
+        return project_and_cull(clip_tri, vp, out_triangles, cull_mode, front_face);
+    }
     ClipTriangle clipped[ESR_MAX_CLIPPED_TRIANGLES];
-    const int clipped_count = clip_triangle_near(clip_tri, clipped);
-
+    const int clipped_count = clip_triangle_near_far(clip_tri, clipped);
     int out_count = 0;
     for (int t = 0; t < clipped_count; ++t) {
-        ScreenTriangle screen_tri;
-        bool ok = true;
-
-        for (int i = 0; i < 3 && ok; ++i) {
-            // 3. Perspective division (Clip Space -> NDC)
-            Vec3 ndc;
-            float inv_w = 1.0f;
-            ok = perspective_divide(clipped[t].v[i], ndc, inv_w);
-
-            // 4. Viewport transformation (NDC -> Framebuffer Pixels)
-            if (ok) {
-                screen_tri.v[i] = viewport_transform(ndc, inv_w, clipped[t].v[i].color, vp,
-                                                     clipped[t].v[i].varyings, clipped[t].v[i].varying_count);
-            }
-        }
-
-        if (ok) {
-            // 5. Backface / Frontface culling (screen space 2D cross product)
-            if (cull_mode != CullMode::None) {
-                const float area = screen_triangle_signed_area(screen_tri.v[0], screen_tri.v[1], screen_tri.v[2]);
-                if (is_triangle_culled(area, cull_mode, front_face)) {
-                    continue; // Culled before rasterization!
-                }
-            }
-            out_triangles[out_count++] = screen_tri;
-        }
+        out_count += project_and_cull(clipped[t], vp, out_triangles + out_count, cull_mode, front_face);
     }
-
     return out_count;
 }
 
