@@ -33,9 +33,26 @@ void st7789_fill_color(uint16_t rgb565);
 void st7789_draw_bitmap(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *data);
 
 /**
- * @brief Convert and draw an RGB888 framebuffer (like the current ESR triangle) onto the screen
+ * @brief Convert an RGB888 framebuffer to RGB565 and present it asynchronously.
+ *
+ * The pixels are converted into a persistent DMA buffer and queued to the SPI
+ * DMA engine; the call returns without waiting for the transfer, so the source
+ * buffer may be overwritten immediately (it is fully consumed before return).
  */
 void st7789_draw_rgb888_buffer(int dst_x, int dst_y, int w, int h, const uint8_t *rgb888_data);
+
+/**
+ * @brief Same as st7789_draw_rgb888_buffer(), with nearest-neighbour scaling of a
+ *        src_w x src_h framebuffer to a dst_w x dst_h window (e.g. 160x120 -> 240x180)
+ *        done during the RGB888 -> RGB565 conversion.
+ */
+void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
+                               int src_w, int src_h, const uint8_t *rgb888_data);
+
+/**
+ * @brief Block until all queued asynchronous display transfers have completed.
+ */
+void st7789_wait_idle(void);
 
 #ifdef __cplusplus
 }

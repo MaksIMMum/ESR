@@ -1,6 +1,8 @@
 #include "st7789.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/spi_master.h"
@@ -12,8 +14,56 @@ static const char *TAG = "ST7789";
 
 static spi_device_handle_t s_spi = NULL;
 
+// ---------------------------------------------------------------------------
+// Async frame presentation state
+//
+// The CPU converts the RGB888 render target into a persistent RGB565 DMA
+// buffer, then queues the pixel data with spi_device_queue_trans() and
+// returns immediately. The GDMA engine streams the frame to the panel in the
+// background while the CPU renders the next frame.
+//
+// Two RGB565 "front" buffers are used in ping-pong fashion when memory allows,
+// so the conversion of frame N+1 also overlaps the transfer of frame N. If the
+// second buffer cannot be allocated, a single buffer is used and the CPU waits
+// for the previous transfer before overwriting it (still non-blocking for the
+// whole render phase).
+//
+// A single SPI transaction on the ESP32-S3 is limited to 2^18 bits (32 KB),
+// so each frame is split into several queued transactions of whole lines.
+// ---------------------------------------------------------------------------
+#define ST7789_MAX_TRANS_BYTES   32000
+#define ST7789_MAX_FRAME_CHUNKS  12
+#define ST7789_QUEUE_SIZE        (ST7789_MAX_FRAME_CHUNKS + 2)
+
+static uint16_t *s_front_buf[2] = {NULL, NULL};
+static int s_front_count = 0;          // 1 or 2 buffers allocated
+static size_t s_front_cap_px = 0;      // capacity of each buffer in pixels
+static int s_front_idx = 0;            // buffer to write the next frame into
+static spi_transaction_t s_frame_trans[ST7789_MAX_FRAME_CHUNKS];
+static int s_pending = 0;              // queued transactions not yet reaped
+
+// Scaling lookup table (destination column -> source column)
+static uint16_t *s_xmap = NULL;
+static int s_xmap_dst_w = 0;
+static int s_xmap_src_w = 0;
+
+void st7789_wait_idle(void)
+{
+    while (s_pending > 0) {
+        spi_transaction_t *done = NULL;
+        esp_err_t ret = spi_device_get_trans_result(s_spi, &done, portMAX_DELAY);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "spi_device_get_trans_result failed: %s", esp_err_to_name(ret));
+            s_pending = 0;
+            return;
+        }
+        s_pending--;
+    }
+}
+
 static void lcd_cmd(uint8_t cmd)
 {
+    st7789_wait_idle(); // polling transfers are illegal while queued DMA is pending
     gpio_set_level((gpio_num_t)ST7789_PIN_DC, 0);
     spi_transaction_t t = {
         .length = 8,
@@ -25,6 +75,7 @@ static void lcd_cmd(uint8_t cmd)
 static void lcd_data(const uint8_t *data, size_t len)
 {
     if (len == 0) return;
+    st7789_wait_idle();
     gpio_set_level((gpio_num_t)ST7789_PIN_DC, 1);
     spi_transaction_t t = {
         .length = len * 8,
@@ -87,7 +138,7 @@ esp_err_t st7789_init(void)
         .sclk_io_num = ST7789_PIN_SCLK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = ST7789_WIDTH * 32 * sizeof(uint16_t),
+        .max_transfer_sz = ST7789_MAX_TRANS_BYTES,
     };
 
     esp_err_t ret = spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
@@ -101,7 +152,7 @@ esp_err_t st7789_init(void)
         .clock_speed_hz = 40 * 1000 * 1000, // 40 MHz SPI clock
         .mode = 0,                          // SPI mode 0
         .spics_io_num = ST7789_PIN_CS,
-        .queue_size = 7,
+        .queue_size = ST7789_QUEUE_SIZE,
     };
 
     ret = spi_bus_add_device(SPI2_HOST, &devcfg, &s_spi);
@@ -194,48 +245,139 @@ void st7789_draw_bitmap(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const ui
     free(dma_buf);
 }
 
+static bool ensure_front_buffers(size_t pixels)
+{
+    if (s_front_count > 0 && s_front_cap_px >= pixels) return true;
+
+    st7789_wait_idle();
+    for (int i = 0; i < 2; ++i) {
+        if (s_front_buf[i]) heap_caps_free(s_front_buf[i]);
+        s_front_buf[i] = NULL;
+    }
+    s_front_count = 0;
+    s_front_cap_px = 0;
+    s_front_idx = 0;
+
+    const size_t bytes = pixels * sizeof(uint16_t);
+    for (int i = 0; i < 2; ++i) {
+        s_front_buf[i] = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (!s_front_buf[i]) break;
+        s_front_count++;
+    }
+
+    if (s_front_count == 0) {
+        ESP_LOGE(TAG, "Failed to allocate %u-byte DMA front buffer", (unsigned)bytes);
+        return false;
+    }
+    s_front_cap_px = pixels;
+    ESP_LOGI(TAG, "Async present: %d x %u-byte DMA front buffer(s) in internal SRAM (%s)",
+             s_front_count, (unsigned)bytes, s_front_count == 2 ? "ping-pong" : "single");
+    return true;
+}
+
+static bool ensure_xmap(int dst_w, int src_w)
+{
+    if (s_xmap && s_xmap_dst_w == dst_w && s_xmap_src_w == src_w) return true;
+
+    if (s_xmap) free(s_xmap);
+    s_xmap = (uint16_t *)malloc((size_t)dst_w * sizeof(uint16_t));
+    if (!s_xmap) {
+        s_xmap_dst_w = s_xmap_src_w = 0;
+        return false;
+    }
+    for (int x = 0; x < dst_w; ++x) {
+        s_xmap[x] = (uint16_t)(((uint32_t)x * (uint32_t)src_w) / (uint32_t)dst_w);
+    }
+    s_xmap_dst_w = dst_w;
+    s_xmap_src_w = src_w;
+    return true;
+}
+
+static inline uint16_t rgb888_to_565_be(const uint8_t *p)
+{
+    uint16_t c = (uint16_t)(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
+    return (uint16_t)((c >> 8) | (c << 8)); // byte-swap for big-endian SPI
+}
+
+void st7789_draw_rgb888_scaled(int dst_x, int dst_y, int dst_w, int dst_h,
+                               int src_w, int src_h, const uint8_t *rgb888_data)
+{
+    if (!s_spi || !rgb888_data || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0) return;
+
+    const size_t frame_px = (size_t)dst_w * dst_h;
+    if (!ensure_front_buffers(frame_px)) return;
+
+    const bool scaled = (dst_w != src_w) || (dst_h != src_h);
+    if (scaled && !ensure_xmap(dst_w, src_w)) {
+        ESP_LOGE(TAG, "Failed to allocate scaling table");
+        return;
+    }
+
+    // With a single front buffer we must wait until DMA has finished reading it.
+    // With ping-pong buffers the in-flight transfer reads the *other* buffer.
+    if (s_front_count < 2) st7789_wait_idle();
+
+    // 1. Convert RGB888 -> RGB565 (optionally nearest-neighbour upscale)
+    uint16_t *dst = s_front_buf[s_front_idx];
+    if (!scaled) {
+        const uint8_t *src = rgb888_data;
+        for (size_t i = 0; i < frame_px; ++i, src += 3) {
+            dst[i] = rgb888_to_565_be(src);
+        }
+    } else {
+        int prev_sy = -1;
+        for (int y = 0; y < dst_h; ++y) {
+            uint16_t *dst_row = dst + (size_t)y * dst_w;
+            const int sy = (int)(((uint32_t)y * (uint32_t)src_h) / (uint32_t)dst_h);
+            if (sy == prev_sy) {
+                // Duplicate line: reuse the row converted just above
+                memcpy(dst_row, dst_row - dst_w, (size_t)dst_w * sizeof(uint16_t));
+                continue;
+            }
+            const uint8_t *src_row = rgb888_data + (size_t)sy * src_w * 3;
+            for (int x = 0; x < dst_w; ++x) {
+                dst_row[x] = rgb888_to_565_be(src_row + s_xmap[x] * 3);
+            }
+            prev_sy = sy;
+        }
+    }
+
+    // 2. Previous frame must be fully on the wire before we change the LCD window
+    st7789_wait_idle();
+
+    // 3. Set LCD window (short polling command transfers)
+    lcd_set_window(dst_x, dst_y, dst_x + dst_w - 1, dst_y + dst_h - 1);
+
+    // 4. Fire-and-forget: queue the frame as whole-line DMA chunks
+    int lines_per_chunk = ST7789_MAX_TRANS_BYTES / (dst_w * (int)sizeof(uint16_t));
+    if (lines_per_chunk < 1) lines_per_chunk = 1;
+    const int min_lines = (dst_h + ST7789_MAX_FRAME_CHUNKS - 1) / ST7789_MAX_FRAME_CHUNKS;
+    if (lines_per_chunk < min_lines) {
+        ESP_LOGE(TAG, "Frame %dx%d too large for async present", dst_w, dst_h);
+        return;
+    }
+
+    gpio_set_level((gpio_num_t)ST7789_PIN_DC, 1); // pixel data
+    int chunk = 0;
+    for (int row = 0; row < dst_h; row += lines_per_chunk, ++chunk) {
+        const int lines = (row + lines_per_chunk <= dst_h) ? lines_per_chunk : (dst_h - row);
+        spi_transaction_t *t = &s_frame_trans[chunk];
+        memset(t, 0, sizeof(*t));
+        t->length = (size_t)dst_w * lines * sizeof(uint16_t) * 8;
+        t->tx_buffer = dst + (size_t)row * dst_w;
+
+        esp_err_t ret = spi_device_queue_trans(s_spi, t, portMAX_DELAY);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "spi_device_queue_trans failed: %s", esp_err_to_name(ret));
+            break;
+        }
+        s_pending++;
+    }
+
+    if (s_front_count == 2) s_front_idx ^= 1;
+}
+
 void st7789_draw_rgb888_buffer(int dst_x, int dst_y, int w, int h, const uint8_t *rgb888_data)
 {
-    if (!s_spi || !rgb888_data || w <= 0 || h <= 0) return;
-
-    // Use a persistent 16-line DMA-capable chunk buffer to eliminate per-frame malloc overhead
-    const int chunk_lines = 16;
-    static uint16_t *s_chunk_buf = NULL;
-    static size_t s_chunk_cap = 0;
-
-    size_t needed_pixels = (size_t)w * chunk_lines;
-    if (!s_chunk_buf || s_chunk_cap < needed_pixels) {
-        if (s_chunk_buf) free(s_chunk_buf);
-        s_chunk_buf = (uint16_t *)heap_caps_malloc(needed_pixels * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (!s_chunk_buf) {
-            ESP_LOGE(TAG, "Failed to allocate DMA chunk buffer for RGB888 blit");
-            return;
-        }
-        s_chunk_cap = needed_pixels;
-    }
-
-    lcd_set_window(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
-
-    int row = 0;
-    while (row < h) {
-        int lines_this_chunk = (row + chunk_lines <= h) ? chunk_lines : (h - row);
-        size_t pixels_this_chunk = (size_t)w * lines_this_chunk;
-
-        for (int r = 0; r < lines_this_chunk; ++r) {
-            const uint8_t *src_row = rgb888_data + ((row + r) * w * 3);
-            uint16_t *dst_row = s_chunk_buf + (r * w);
-            for (int col = 0; col < w; ++col) {
-                uint8_t cr = src_row[col * 3 + 0];
-                uint8_t cg = src_row[col * 3 + 1];
-                uint8_t cb = src_row[col * 3 + 2];
-
-                // Convert RGB888 -> RGB565 and byte-swap for SPI
-                uint16_t rgb565 = ((cr & 0xF8) << 8) | ((cg & 0xFC) << 3) | (cb >> 3);
-                dst_row[col] = (rgb565 >> 8) | (rgb565 << 8);
-            }
-        }
-
-        lcd_data((const uint8_t *)s_chunk_buf, pixels_this_chunk * sizeof(uint16_t));
-        row += lines_this_chunk;
-    }
+    st7789_draw_rgb888_scaled(dst_x, dst_y, w, h, w, h, rgb888_data);
 }

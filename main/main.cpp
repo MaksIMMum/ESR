@@ -49,6 +49,24 @@
 #define RENDER_H               120
 
 
+// Display Output Scaling (nearest-neighbour, done during RGB888 -> RGB565 DMA conversion):
+//   0 : Native 1:1, centered on the panel (fastest, ~7.7 ms SPI transfer at 160x120)
+//   1 : Upscale to 240x180 (fills panel width, keeps 4:3 aspect)
+//   2 : Upscale to 240x240 (fills a square area, stretches vertically)
+#define DISPLAY_SCALE_MODE     0
+
+#if DISPLAY_SCALE_MODE == 1
+#define DISPLAY_W              240
+#define DISPLAY_H              180
+#elif DISPLAY_SCALE_MODE == 2
+#define DISPLAY_W              240
+#define DISPLAY_H              240
+#else
+#define DISPLAY_W              RENDER_W
+#define DISPLAY_H              RENDER_H
+#endif
+
+
 
 //   1 : 16-bit Depth Buffer active (solid occlusion, Early-Z active)
 //   0 : Disabled (back faces overdraw front faces)
@@ -214,8 +232,8 @@ extern "C" void app_main(void) {
     }
 
     // Centering offsets on physical 240x320 panel
-    const int dst_x = (240 - RENDER_W) / 2;
-    const int dst_y = (320 - RENDER_H) / 2;
+    const int dst_x = (240 - DISPLAY_W) / 2;
+    const int dst_y = (320 - DISPLAY_H) / 2;
 
     using namespace esr;
 
@@ -309,9 +327,11 @@ extern "C" void app_main(void) {
         draw_text(fb_target, 4, RENDER_H - 10, badge, 180, 200, 230, true);
 #endif
 
+        // Async present: converts fb -> DMA front buffer, queues SPI DMA and returns
+        // immediately; the transfer overlaps rendering of the next frame.
         profiler.begin_stage(ProfileStage::Present);
 #ifdef ESP_PLATFORM
-        st7789_draw_rgb888_buffer(dst_x, dst_y, RENDER_W, RENDER_H, fb_data);
+        st7789_draw_rgb888_scaled(dst_x, dst_y, DISPLAY_W, DISPLAY_H, RENDER_W, RENDER_H, fb_data);
 #endif
         profiler.end_stage(ProfileStage::Present);
 
