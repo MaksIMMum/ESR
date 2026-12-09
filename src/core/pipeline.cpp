@@ -164,6 +164,33 @@ int process_triangle(const void* v0,
         }
     }
 
+    return process_clip_triangle(clip_tri, vp, out_triangles, cull_mode, front_face, interp_mode);
+}
+
+bool clip_triangle_early_reject(const ClipTriangle& tri,
+                                const Viewport& vp,
+                                CullMode cull_mode,
+                                WindingOrder front_face) {
+    for (int i = 0; i < 3; ++i) {
+        if (!(near_plane_distance(tri.v[i]) >= 0.0f)) return false; // needs clipping
+    }
+    ScreenVertex s[3];
+    for (int i = 0; i < 3; ++i) {
+        Vec3 ndc;
+        float inv_w = 1.0f;
+        if (!perspective_divide(tri.v[i], ndc, inv_w)) return true; // dropped
+        s[i] = viewport_transform(ndc, inv_w, tri.v[i].color, vp, nullptr, 0);
+    }
+    if (cull_mode == CullMode::None) return false;
+    return is_triangle_culled(screen_triangle_signed_area(s[0], s[1], s[2]), cull_mode, front_face);
+}
+
+int process_clip_triangle(ClipTriangle& clip_tri,
+                          const Viewport& vp,
+                          ScreenTriangle out_triangles[ESR_MAX_CLIPPED_TRIANGLES],
+                          CullMode cull_mode,
+                          WindingOrder front_face,
+                          InterpMode interp_mode) {
     // Flat: propagate the provoking vertex (v0) attributes to every vertex before
     // clipping. Clipped triangles may start at a newly created vertex, so this is
     // the only point where "v0 of the original triangle" is still known.

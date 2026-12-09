@@ -296,6 +296,32 @@ int process_triangle(const Vertex3D& v0,
                      InterpMode interp_mode = InterpMode::ScreenSpace);
 
 /**
+ * Geometry stage after the vertex shader: (Flat attribute propagation) ->
+ * Near-plane clipping -> Perspective Divide -> Viewport -> Culling.
+ * `tri` holds clip-space vertices with their attributes (modified in place
+ * for Flat mode). Used by process_triangle() and by the C API's built-in
+ * path, which transforms every vertex only once per draw.
+ */
+int process_clip_triangle(ClipTriangle& tri,
+                          const Viewport& vp,
+                          ScreenTriangle out_triangles[ESR_MAX_CLIPPED_TRIANGLES],
+                          CullMode cull_mode,
+                          WindingOrder front_face,
+                          InterpMode interp_mode);
+
+/**
+ * True if a clip-space triangle that needs no near-plane clipping (every
+ * vertex has z + w >= 0) is dropped by the divide or rejected by culling.
+ * Gives exactly the decision process_clip_triangle() would make, from the
+ * positions alone, so expensive per-triangle work (lighting) can be skipped.
+ * Returns false whenever clipping would be needed (decided later).
+ */
+bool clip_triangle_early_reject(const ClipTriangle& tri,
+                                const Viewport& vp,
+                                CullMode cull_mode,
+                                WindingOrder front_face);
+
+/**
  * Programmable geometry stage for one triangle using a Vertex Shader callback:
  *   VertexShader -> Near-plane clipping -> Perspective Divide -> Viewport -> Culling.
  */

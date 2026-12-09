@@ -111,6 +111,22 @@ void light_triangle(const Vertex3D in[3],
                     WindingOrder front_face,
                     Vertex3D out[3]);
 
+/** Object -> world transform of a point by an affine matrix (w = 1). */
+Vec3 model_transform_point(const Mat4& model, Vec3 p);
+
+/**
+ * light_triangle() for callers that already have the per-vertex data:
+ * world-space positions (model_transform_point) and clip-space w (the fog
+ * distance). Writes the lit vertex colors. Gives exactly the same colors as
+ * light_triangle(); lets a renderer transform each shared vertex only once.
+ */
+void light_triangle_colors(const Vec3 world[3],
+                           const float clip_w[3],
+                           const Vec3 color[3],
+                           const LightingState& lighting,
+                           WindingOrder front_face,
+                           Vec3 out_color[3]);
+
 /**
  * Same as draw_mesh(), with the global light and fog applied to every triangle
  * of the built-in vertex path. If `state.vertex_shader` is set, the custom

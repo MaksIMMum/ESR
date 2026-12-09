@@ -1,4 +1,6 @@
 #include "esr/esr_raster.hpp"
+
+#include <type_traits>
 #include "esr/esr_depth.hpp"
 
 #include <cmath>
@@ -176,6 +178,38 @@ inline uint8_t unit_to_u8(float v) {
  * UseShader   : true  -> call pixel_shader(varyings), write RGB565 result;
  *               false -> varyings[0..2] are RGB in [0, 1], written directly.
  */
+/**
+ * Covered pixel span of one row: the k in [0, n) with w_i + k * s_i >= 0 for
+ * all three edges (the exact per-pixel coverage test, solved with integer
+ * math). The triangle is convex, so the covered set is one interval.
+ * Returns false if the row covers nothing. U is the unsigned type of T.
+ */
+template <typename T, typename U>
+inline bool row_span(const T w[3], const T s[3], int n, int& k0, int& k1) {
+    int lo = 0, hi = n - 1;
+    for (int i = 0; i < 3; ++i) {
+        const T wi = w[i], si = s[i];
+        if (si > 0) {
+            if (wi < 0) { // first k with wi + k*si >= 0: ceil(-wi / si)
+                const U num = static_cast<U>(U(0) - static_cast<U>(wi));
+                const U k = (num + static_cast<U>(si) - 1) / static_cast<U>(si);
+                if (k > static_cast<U>(hi)) return false;
+                if (static_cast<int>(k) > lo) lo = static_cast<int>(k);
+            }
+        } else if (si < 0) {
+            if (wi < 0) return false; // only decreases from here
+            // last k with wi + k*si >= 0: floor(wi / -si)
+            const U k = static_cast<U>(wi) / static_cast<U>(U(0) - static_cast<U>(si));
+            if (k < static_cast<U>(hi)) hi = static_cast<int>(k);
+        } else if (wi < 0) {
+            return false; // edge parallel to the row and outside
+        }
+    }
+    k0 = lo;
+    k1 = hi;
+    return lo <= hi;
+}
+
 template <typename T, bool HasDepth, bool Perspective, bool UseShader>
 int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                 const Edge e[3], const VaryingSetup& v_setup, const DepthSetup& d,
@@ -190,7 +224,11 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
     T row0 = static_cast<T>(e[0].biased);
     T row1 = static_cast<T>(e[1].biased);
     T row2 = static_cast<T>(e[2].biased);
-    int32_t row_z = d.z;
+    // Depth is stepped across the whole AABB, so outside the triangle the
+    // 16.15 value can run past INT32_MAX. Accumulate in uint32_t (wrapping is
+    // well defined) and reinterpret as signed when used: inside the triangle
+    // the value is always back in range.
+    uint32_t row_z = static_cast<uint32_t>(d.z);
 
     float row_v[ESR_MAX_VARYINGS];
     for (uint8_t k = 0; k < v_setup.count; ++k) {
@@ -209,27 +247,45 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
     }
 
     int written = 0;
+    using U = typename std::make_unsigned<T>::type;
+    const T sx[3] = {sx0, sx1, sx2};
+    const int n = maxx - minx + 1;
 
     for (int y = miny; y <= maxy; ++y) {
-        T w0 = row0, w1 = row1, w2 = row2;
-        int32_t z = row_z;
-        uint8_t* p = row_ptr;
-        uint16_t* dp = depth_row_ptr;
-        bool entered = false;
+        const T wrow[3] = {row0, row1, row2};
+        int k0 = 0, k1 = -1;
+        if (!row_span<T, U>(wrow, sx, n, k0, k1)) {
+            k0 = 0; // empty row: no pixel is visited
+            k1 = -1;
+        }
 
         float cur_v[ESR_MAX_VARYINGS];
         for (uint8_t k = 0; k < v_setup.count; ++k) {
             cur_v[k] = row_v[k];
         }
         float q = row_q;
+        // Skip the uncovered start of the row. The float attributes are
+        // advanced with the same additions the per-pixel walk would do, so
+        // the result stays bit-identical; coverage and depth work is skipped.
+        if (k1 >= k0) {
+            for (int s = 0; s < k0; ++s) {
+                for (uint8_t k = 0; k < v_setup.count; ++k) {
+                    cur_v[k] += v_setup.dvdx[k];
+                }
+                if constexpr (Perspective) {
+                    q += v_setup.dqdx;
+                }
+            }
+        }
+        uint32_t z = row_z + static_cast<uint32_t>(k0) * static_cast<uint32_t>(d.dzdx);
+        uint8_t* p = row_ptr + k0 * 3;
+        uint16_t* dp = depth_row_ptr ? depth_row_ptr + k0 : nullptr;
 
-        for (int x = minx; x <= maxx; ++x) {
-            if ((w0 | w1 | w2) >= 0) {
-                entered = true;
-
+        for (int x = k0; x <= k1; ++x) {
+            {
                 bool pass = true;
                 if constexpr (HasDepth) {
-                    const uint16_t frag_z = to_u16_depth(z);
+                    const uint16_t frag_z = to_u16_depth(static_cast<int32_t>(z));
                     if (eval_depth_test(frag_z, *dp, d.func)) {
                         *dp = frag_z;
                     } else {
@@ -260,11 +316,8 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                     }
                     ++written;
                 }
-            } else if (entered) {
-                break;
             }
 
-            w0 += sx0; w1 += sx1; w2 += sx2;
             for (uint8_t k = 0; k < v_setup.count; ++k) {
                 cur_v[k] += v_setup.dvdx[k];
             }
@@ -272,7 +325,7 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
                 q += v_setup.dqdx;
             }
             if constexpr (HasDepth) {
-                z += d.dzdx;
+                z += static_cast<uint32_t>(d.dzdx);
                 ++dp;
             }
             p += 3;
@@ -287,7 +340,7 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
         }
         row_ptr += pitch;
         if constexpr (HasDepth) {
-            row_z += d.dzdy;
+            row_z += static_cast<uint32_t>(d.dzdy);
             depth_row_ptr += depth_pitch;
         }
     }
@@ -296,29 +349,36 @@ int walk_shader(Framebuffer& fb, int minx, int miny, int maxx, int maxy,
 }
 
 /**
- * Walk the AABB. T is int32_t (fast path) or int64_t (huge triangles).
- * HasDepth enables zero-overhead compile-time elimination of depth testing when false.
- * Per pixel: 3 integer adds + 1 sign test for coverage, 3 integer adds for color,
- * and 1 integer add + Early-Z test when depth testing is active.
+ * Fixed-point (Flat / ScreenSpace Gouraud) walker. For each row the covered
+ * span is computed directly from the edge functions (row_span), so the inner
+ * loop has no coverage test and never visits empty pixels of the AABB.
+ * Produces exactly the pixels of a per-pixel edge test.
+ *   ConstColor : all color gradients are zero (flat faces) - no color stepping.
+ *   DepthLess  : depth func is Less (the default) - no per-pixel switch.
+ * Depth / color are accumulated in uint32_t: outside the covered span the
+ * extrapolated 16.15 / 8.16 values may exceed int32, wrapping is well defined
+ * and the values are back in range inside the triangle.
  */
-template <typename T, bool HasDepth>
-int walk(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3], const ColorSetup& c, const DepthSetup& d) {
-    const T sx0 = static_cast<T>(e[0].step_x);
-    const T sx1 = static_cast<T>(e[1].step_x);
-    const T sx2 = static_cast<T>(e[2].step_x);
-    const T sy0 = static_cast<T>(e[0].step_y);
-    const T sy1 = static_cast<T>(e[1].step_y);
-    const T sy2 = static_cast<T>(e[2].step_y);
+template <typename T, bool HasDepth, bool ConstColor, bool DepthLess>
+int walk_spans(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3],
+               const ColorSetup& c, const DepthSetup& d) {
+    using U = typename std::make_unsigned<T>::type;
+    const T sx[3] = {static_cast<T>(e[0].step_x), static_cast<T>(e[1].step_x),
+                     static_cast<T>(e[2].step_x)};
+    const T sy[3] = {static_cast<T>(e[0].step_y), static_cast<T>(e[1].step_y),
+                     static_cast<T>(e[2].step_y)};
+    T row[3] = {static_cast<T>(e[0].biased), static_cast<T>(e[1].biased),
+                static_cast<T>(e[2].biased)};
 
-    T row0 = static_cast<T>(e[0].biased);
-    T row1 = static_cast<T>(e[1].biased);
-    T row2 = static_cast<T>(e[2].biased);
-    int32_t row_r = c.r, row_g = c.g, row_b = c.b;
-    int32_t row_z = d.z;
+    uint32_t row_r = static_cast<uint32_t>(c.r), row_g = static_cast<uint32_t>(c.g),
+             row_b = static_cast<uint32_t>(c.b);
+    uint32_t row_z = static_cast<uint32_t>(d.z);
+    const uint32_t drdx = static_cast<uint32_t>(c.drdx), dgdx = static_cast<uint32_t>(c.dgdx),
+                   dbdx = static_cast<uint32_t>(c.dbdx), dzdx = static_cast<uint32_t>(d.dzdx);
 
+    const int n = maxx - minx + 1;
     const int pitch = fb.width * 3;
     uint8_t* row_ptr = fb.color + (static_cast<long>(miny) * fb.width + minx) * 3;
-
     uint16_t* depth_row_ptr = nullptr;
     int depth_pitch = 0;
     if constexpr (HasDepth) {
@@ -326,59 +386,85 @@ int walk(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3
         depth_row_ptr = d.db->data + (static_cast<long>(miny) * d.db->width + minx);
     }
 
+    // Constant color: convert once.
+    const uint8_t cr = to_u8(c.r), cg = to_u8(c.g), cb = to_u8(c.b);
+
     int written = 0;
-
     for (int y = miny; y <= maxy; ++y) {
-        T w0 = row0, w1 = row1, w2 = row2;
-        int32_t r = row_r, g = row_g, b = row_b;
-        int32_t z = row_z;
-        uint8_t* p = row_ptr;
-        uint16_t* dp = depth_row_ptr;
-        bool entered = false;
-
-        for (int x = minx; x <= maxx; ++x) {
-            // Inside <=> all three biased edge values are >= 0 (sign bits clear).
-            if ((w0 | w1 | w2) >= 0) {
-                entered = true;
-
-                // Early-Z test: compare incoming fragment depth against depth buffer.
+        int k0, k1;
+        if (row_span<T, U>(row, sx, n, k0, k1)) {
+            const uint32_t k = static_cast<uint32_t>(k0);
+            uint8_t* p = row_ptr + k0 * 3;
+            uint16_t* dp = nullptr;
+            uint32_t z = 0;
+            if constexpr (HasDepth) {
+                dp = depth_row_ptr + k0;
+                z = row_z + k * dzdx;
+            }
+            uint32_t r = 0, g = 0, b = 0;
+            if constexpr (!ConstColor) {
+                r = row_r + k * drdx;
+                g = row_g + k * dgdx;
+                b = row_b + k * dbdx;
+            }
+            for (int x = k0; x <= k1; ++x) {
+                bool pass = true;
                 if constexpr (HasDepth) {
-                    const uint16_t frag_z = to_u16_depth(z);
-                    if (eval_depth_test(frag_z, *dp, d.func)) {
-                        *dp = frag_z; // Pass: update depth buffer
-                        p[0] = to_u8(r);
-                        p[1] = to_u8(g);
-                        p[2] = to_u8(b);
-                        ++written;
+                    const uint16_t frag_z = to_u16_depth(static_cast<int32_t>(z));
+                    pass = DepthLess ? (frag_z < *dp) : eval_depth_test(frag_z, *dp, d.func);
+                    if (pass) *dp = frag_z;
+                    z += dzdx;
+                    ++dp;
+                }
+                if (pass) {
+                    if constexpr (ConstColor) {
+                        p[0] = cr;
+                        p[1] = cg;
+                        p[2] = cb;
+                    } else {
+                        p[0] = to_u8(static_cast<int32_t>(r));
+                        p[1] = to_u8(static_cast<int32_t>(g));
+                        p[2] = to_u8(static_cast<int32_t>(b));
                     }
-                } else {
-                    p[0] = to_u8(r);
-                    p[1] = to_u8(g);
-                    p[2] = to_u8(b);
                     ++written;
                 }
-            } else if (entered) {
-                break; // Triangle is convex: the span on this row has ended.
+                if constexpr (!ConstColor) {
+                    r += drdx;
+                    g += dgdx;
+                    b += dbdx;
+                }
+                p += 3;
             }
-
-            w0 += sx0; w1 += sx1; w2 += sx2;
-            r += c.drdx; g += c.dgdx; b += c.dbdx;
-            if constexpr (HasDepth) {
-                z += d.dzdx;
-                ++dp;
-            }
-            p += 3;
         }
-
-        row0 += sy0; row1 += sy1; row2 += sy2;
-        row_r += c.drdy; row_g += c.dgdy; row_b += c.dbdy;
+        row[0] += sy[0];
+        row[1] += sy[1];
+        row[2] += sy[2];
+        if constexpr (!ConstColor) {
+            row_r += static_cast<uint32_t>(c.drdy);
+            row_g += static_cast<uint32_t>(c.dgdy);
+            row_b += static_cast<uint32_t>(c.dbdy);
+        }
         row_ptr += pitch;
         if constexpr (HasDepth) {
-            row_z += d.dzdy;
+            row_z += static_cast<uint32_t>(d.dzdy);
             depth_row_ptr += depth_pitch;
         }
     }
     return written;
+}
+
+/** Walk the AABB. T is int32_t (fast path) or int64_t (huge triangles). */
+template <typename T, bool HasDepth>
+int walk(Framebuffer& fb, int minx, int miny, int maxx, int maxy, const Edge e[3],
+         const ColorSetup& c, const DepthSetup& d) {
+    const bool const_color = (c.drdx | c.dgdx | c.dbdx | c.drdy | c.dgdy | c.dbdy) == 0;
+    const bool less = !HasDepth || d.func == DepthFunc::Less;
+    if (const_color) {
+        return less ? walk_spans<T, HasDepth, true, true>(fb, minx, miny, maxx, maxy, e, c, d)
+                    : walk_spans<T, HasDepth, true, false>(fb, minx, miny, maxx, maxy, e, c, d);
+    }
+    return less ? walk_spans<T, HasDepth, false, true>(fb, minx, miny, maxx, maxy, e, c, d)
+                : walk_spans<T, HasDepth, false, false>(fb, minx, miny, maxx, maxy, e, c, d);
 }
 
 /** Instantiate walk_shader for the runtime (fits_32, has_depth) combination. */
@@ -512,9 +598,9 @@ int rasterize_line(const ScreenVertex& v0,
                     p[1] = esr_rgb565_g(col565);
                     p[2] = esr_rgb565_b(col565);
                 } else {
-                    p[0] = to_u8(r);
-                    p[1] = to_u8(g);
-                    p[2] = to_u8(b);
+                    p[0] = to_u8(static_cast<int32_t>(r));
+                    p[1] = to_u8(static_cast<int32_t>(g));
+                    p[2] = to_u8(static_cast<int32_t>(b));
                 }
                 ++written;
             }
