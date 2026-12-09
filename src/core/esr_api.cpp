@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "esr/esr_depth.hpp"
+#include "esr/esr_lighting.hpp"
 #include "esr/esr_math.h"
 #include "esr/esr_pipeline.hpp"
 #include "esr/esr_raster.hpp"
@@ -38,6 +39,8 @@ struct Context {
     esr_pixel_shader_fn pixel_shader = nullptr;
     const void* uniforms = nullptr;
     esr::Mat4 mvp = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+    esr::Mat4 model = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+    esr::LightingState lighting; // global sun + fog, off by default
 
     const uint8_t* vertices = nullptr;
     uint32_t vertex_count = 0;
@@ -128,6 +131,8 @@ inline esr_mat4_t to_c(const esr::Mat4& m) {
 }
 
 inline esr::Vec3 to_core(esr_vec3_t v) { return esr::Vec3{v.x, v.y, v.z}; }
+
+inline bool is_finite(float v) { return v - v == 0.0f; } // false for NaN and +-inf
 
 /**
  * Adapter between the C vertex shader signature (esr_vertex_out_t) and the
@@ -283,6 +288,53 @@ void esr_set_mvp(const esr_mat4_t* mvp) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Global lighting & fog                                                */
+/* ------------------------------------------------------------------ */
+
+void esr_set_light(const esr_light_t* light) {
+    if (!require_context()) return;
+    if (!light) {
+        g_ctx.lighting.lighting_enabled = false;
+        return;
+    }
+    const esr::Vec3 dir = to_core(light->direction);
+    const float len2 = esr::vec3_dot(dir, dir);
+    if (!is_finite(len2) || !(len2 > 1e-12f)) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.lighting.light = esr::make_directional_light(dir, to_core(light->diffuse),
+                                                       to_core(light->ambient));
+    g_ctx.lighting.lighting_enabled = true;
+}
+
+void esr_set_model(const esr_mat4_t* model) {
+    if (!require_context()) return;
+    if (!model) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.model = to_core(*model);
+}
+
+void esr_set_fog(const esr_fog_t* fog) {
+    if (!require_context()) return;
+    if (!fog) {
+        g_ctx.lighting.fog_enabled = false;
+        return;
+    }
+    if (!is_finite(fog->start) || !is_finite(fog->end) || !(fog->start >= 0.0f) ||
+        !(fog->end > fog->start)) {
+        set_error(ESR_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    g_ctx.lighting.fog.start = fog->start;
+    g_ctx.lighting.fog.end = fog->end;
+    g_ctx.lighting.fog.color = to_core(fog->color);
+    g_ctx.lighting.fog_enabled = true;
+}
+
+/* ------------------------------------------------------------------ */
 /* Draw calls                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -327,16 +379,21 @@ uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
     esr::DepthBuffer* db = (g_ctx.depth_test && g_ctx.db.data) ? &g_ctx.db : nullptr;
     const esr::PixelShader ps = g_ctx.pixel_shader;
     const void* uniforms = g_ctx.uniforms;
+    const bool lit = g_ctx.lighting.lighting_enabled || g_ctx.lighting.fog_enabled;
 
     uint32_t pixels = 0;
     for (uint32_t i = 0; i < usable; i += 3) {
         esr::ScreenTriangle tris[esr::ESR_MAX_CLIPPED_TRIANGLES];
         int n;
         if (builtin_vs) {
-            const esr::Vertex3D v0 = load_builtin_vertex(indices[i + 0]);
-            const esr::Vertex3D v1 = load_builtin_vertex(indices[i + 1]);
-            const esr::Vertex3D v2 = load_builtin_vertex(indices[i + 2]);
-            n = esr::process_triangle(v0, v1, v2, g_ctx.mvp, g_ctx.viewport, tris,
+            esr::Vertex3D v[3] = {load_builtin_vertex(indices[i + 0]),
+                                  load_builtin_vertex(indices[i + 1]),
+                                  load_builtin_vertex(indices[i + 2])};
+            if (lit) {
+                esr::Vertex3D in[3] = {v[0], v[1], v[2]};
+                esr::light_triangle(in, g_ctx.model, g_ctx.mvp, g_ctx.lighting, st.front_face, v);
+            }
+            n = esr::process_triangle(v[0], v[1], v[2], g_ctx.mvp, g_ctx.viewport, tris,
                                       st.cull_mode, st.front_face, st.interp_mode);
         } else {
             const uint8_t* base = g_ctx.vertices;

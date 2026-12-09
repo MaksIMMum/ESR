@@ -10,6 +10,7 @@
 #include "esr/esr_shader.hpp"
 #include "esr/esr_profiler.hpp"
 #include "esr/esr_font.hpp"
+#include "esr/esr_lighting.hpp"
 
 // 3D Model Assets
 #include "models/car.h"
@@ -105,6 +106,23 @@
 #define ROT_SPEED_X            0.0f
 
 
+// Global Lighting: one directional sun shared by every model.
+//   1 : Lambert diffuse with auto-computed world-space face normals
+//   0 : Unlit vertex colors
+#define ENABLE_LIGHTING        1
+#define SUN_DIR_X              (-0.4f)   // Direction towards the sun (world space)
+#define SUN_DIR_Y              0.8f
+#define SUN_DIR_Z              0.6f
+#define SUN_DIFFUSE            0.85f
+#define SUN_AMBIENT            0.25f
+
+//   1 : Distance fog blending far geometry into the background color
+//   0 : Disabled
+#define ENABLE_FOG             0
+#define FOG_START              4.0f
+#define FOG_END                12.0f
+
+
 
 struct ModelConfig {
     const esr::Mesh3D* mesh;
@@ -117,7 +135,7 @@ static const ModelConfig MODELS[] = {
     {&CAR_MESH,       "Low-Poly Sports Car (148 tris)", 3.0f, esr::WindingOrder::CCW},
     {&CUBE_MESH,      "Unit Cube (12 tris)",            3.4f, esr::WindingOrder::CW},
     {&ICOSPHERE_MESH, "Icosphere (80 tris)",            2.8f, esr::WindingOrder::CCW},
-    {&PYRAMID_MESH,   "Pyramid (6 tris)",               3.2f, esr::WindingOrder::CW},
+    {&PYRAMID_MESH,   "Pyramid (6 tris)",               3.2f, esr::WindingOrder::CCW},
     {&DRONE_MESH,     "Low-Poly Drone (1264 tris)",     3.2f, esr::WindingOrder::CCW},
 };
 
@@ -309,8 +327,19 @@ extern "C" void app_main(void) {
         state.interp_mode = interp_mode;
 
 
+        LightingState lighting;
+        lighting.lighting_enabled = (ENABLE_LIGHTING != 0);
+        lighting.light = make_directional_light(vec3(SUN_DIR_X, SUN_DIR_Y, SUN_DIR_Z),
+                                                vec3(SUN_DIFFUSE, SUN_DIFFUSE, SUN_DIFFUSE),
+                                                vec3(SUN_AMBIENT, SUN_AMBIENT, SUN_AMBIENT));
+        lighting.fog_enabled = (ENABLE_FOG != 0);
+        lighting.fog.start = FOG_START;
+        lighting.fog.end = FOG_END;
+        lighting.fog.color = vec3(16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f); // = clear color
+
         DepthBuffer* active_db = (ENABLE_DEPTH_TEST != 0) ? &depth_buf : nullptr;
-        int pixels_drawn = draw_mesh(*active_model.mesh, mvp, vp, fb_target, active_db, state, &profiler);
+        int pixels_drawn = draw_mesh_lit(*active_model.mesh, model, mvp, lighting, vp,
+                                         fb_target, active_db, state, &profiler);
 
         uint32_t total_tris = active_model.mesh->index_count / 3;
         uint32_t tris_drawn = (state.cull_mode != CullMode::None) ? (total_tris / 2) : total_tris;
