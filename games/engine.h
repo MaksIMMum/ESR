@@ -244,7 +244,6 @@ extern const GameDef GAME_DEF_SUMO;
 extern const GameDef GAME_DEF_TANKS;
 extern const GameDef GAME_DEF_HOCKEY;
 extern const GameDef GAME_DEF_DRONE;
-extern const GameDef GAME_DEF_REACTOR;
 
 /** Shared procedural models (built into the current pool). */
 Mesh build_tank_mesh(Rgb body);   /* tanks.cpp,  front = +Z */
@@ -254,8 +253,6 @@ struct DroneMeshes { Mesh body, prop; };
 DroneMeshes build_drone_meshes(void);                    /* drone.cpp */
 /** Draw the drone at `world`, propellers spun by angle `spin`. */
 void draw_drone(const DroneMeshes& m, const esr_mat4_t& world, float spin);
-Mesh build_sentry_mesh(Rgb top);  /* reactor.cpp, hover robot, front = +Z */
-Mesh build_bolt_gun_mesh(void);   /* reactor.cpp, first-person gun, barrel +Z */
 
 /** Request a game switch at the end of this frame. */
 void games_switch(game_id_t id, bool vs_cpu);

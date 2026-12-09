@@ -110,7 +110,6 @@ driver upscales the frame to 240x240.
 | **Tank Duel**: shells bounce off walls twice, first to 5 hits | 2P / vs CPU | stick = drive + aim, button = fire |
 | **Hover Hockey**: air hockey, first to 5 goals | 2P / vs CPU | stick = mallet, button = power strike |
 | **Drone Gates**: race through 8 gates in a foggy forest | 1P | left = climb/turn, right = fly/strafe, R button = boost, L button = respawn |
-| **Reactor Run**: first-person shooter in a dark power station. Find the yellow keycard, open the door, reach the exit, past 7 sentry robots | 1P | left = walk/strafe, right = turn, R button = fire, L button = quick 180° turn |
 
 Player 1 uses the left stick and button, player 2 the right ones. In the menu,
 push a stick left or right to switch a game between **2P** and **VS CPU**.

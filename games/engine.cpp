@@ -37,8 +37,8 @@ float rng_float(float lo, float hi) {
 /* One shared pool, reset whenever a game starts. Allocated with malloc so on
  * the ESP32-S3 (> CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL bytes) it lands in PSRAM
  * and leaves the fast internal SRAM to the frame / depth / DMA buffers. */
-static constexpr uint32_t POOL_VERTS = 4096;   /* 96 KB  */
-static constexpr uint32_t POOL_INDICES = 12288; /* 24 KB  */
+static constexpr uint32_t POOL_VERTS = 2560;
+static constexpr uint32_t POOL_INDICES = 7680;
 
 static esr_vertex_t* s_pool_v = nullptr;
 static uint16_t*     s_pool_i = nullptr;

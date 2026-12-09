@@ -45,7 +45,6 @@ typedef enum game_id_t {
     GAME_TANKS,   /* Tank Duel     - 2P / vs CPU */
     GAME_HOCKEY,  /* Hover Hockey  - 2P / vs CPU */
     GAME_DRONE,   /* Drone Gates   - 1P          */
-    GAME_REACTOR, /* Reactor Run   - 1P, first person */
     GAME_COUNT
 } game_id_t;
 

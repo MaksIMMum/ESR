@@ -164,14 +164,10 @@ static void bot_input(game_id_t id, game_input_t* in, float* hold, float dt) {
         in->p[0].x = in->p[1].x = 0.0f;
     }
     if (id == GAME_DRONE) in->p[1].y = 0.9f; // keep flying forward
-    if (id == GAME_REACTOR) {                // walk around and keep firing
-        in->p[0].y = fabsf(in->p[0].y);
-        in->p[1].down = frand() < 0.5f;
-    }
 }
 
 static void run_benchmark(const uint16_t* fb, const esr_config_t* cfg) {
-    const game_id_t ids[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE, GAME_REACTOR};
+    const game_id_t ids[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE};
     const float seconds = 8.0f;
     printf("\n=== ESR Arcade benchmark: %.0f s per game and core count, %dx%d -> %dx%d ===\n",
            (double)seconds, GAME_W, GAME_H, OUT_W, OUT_H);

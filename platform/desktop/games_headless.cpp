@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
         {GAME_SUMO, true, "sumo_cpu"},     {GAME_SUMO, false, "sumo_2p"},
         {GAME_TANKS, true, "tanks_cpu"},   {GAME_TANKS, false, "tanks_2p"},
         {GAME_HOCKEY, true, "hockey_cpu"}, {GAME_HOCKEY, false, "hockey_2p"},
-        {GAME_DRONE, false, "drone"},       {GAME_REACTOR, false, "reactor"},
+        {GAME_DRONE, false, "drone"},
     };
     const float dt = 1.0f / 30.0f;
     const int frames = (int)(seconds / dt);

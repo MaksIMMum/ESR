@@ -9,7 +9,7 @@
 
 #include <stdio.h>
 
-static const game_id_t ITEMS[] = {GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE, GAME_REACTOR};
+static const game_id_t ITEMS[] = {GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE};
 static constexpr int ITEM_COUNT = (int)(sizeof(ITEMS) / sizeof(ITEMS[0]));
 
 static const char* const TAGLINES[] = {
@@ -17,11 +17,10 @@ static const char* const TAGLINES[] = {
     "BOUNCE SHELLS, FIRST TO 5",
     "AIR HOCKEY, FIRST TO 5",
     "FLY THROUGH ALL 8 GATES",
-    "FIND THE KEY AND GET OUT",
 };
 
 /** One-player games have no 2P / VS CPU choice. */
-static bool solo(game_id_t id) { return id == GAME_DRONE || id == GAME_REACTOR; }
+static bool solo(game_id_t id) { return id == GAME_DRONE; }
 
 static int   s_sel = 0;
 static bool  s_cpu[ITEM_COUNT] = {};
@@ -30,7 +29,7 @@ static float s_mode_timer = 0.0f;
 static float s_spin = 0.0f;
 static float s_time = 0.0f;
 
-static Mesh s_turntable, s_tank, s_mallet_a, s_mallet_b, s_puck, s_sentry, s_gun;
+static Mesh s_turntable, s_tank, s_mallet_a, s_mallet_b, s_puck;
 static DroneMeshes s_drone;
 
 static void menu_enter(bool) {
@@ -43,8 +42,6 @@ static void menu_enter(bool) {
     b.cylinder(0, 0, 0.32f, 0.0f, 0.12f, 14, Rgb{0.1f, 0.1f, 0.1f}, Rgb{1.0f, 0.85f, 0.2f});
     s_puck = b.finish();
     s_drone = build_drone_meshes();
-    s_sentry = build_sentry_mesh(Rgb{0.90f, 0.45f, 0.10f});
-    s_gun = build_bolt_gun_mesh();
     s_nav_timer = 0.3f; // ignore the stick for a moment after returning
     s_spin = 0.0f;      // (selection and 2P / CPU choices are remembered)
     s_time = 0.0f;
@@ -105,10 +102,6 @@ static void menu_render(void) {
             draw(s_mallet_b, xform_y(v3(0.9f, 0, 0), 0, 1.0f));
             draw(s_puck, xform_y(v3(0.6f * sinf(s_time * 2.5f), 0, 0.3f), 0, 1.0f));
             break;
-        case GAME_REACTOR:
-            draw(s_sentry, xform_y(v3(-0.45f, 0.75f + 2.0f * bob, 0), s_spin, 1.5f));
-            draw(s_gun, xform(v3(0.85f, 0.5f, 0.3f), s_spin + 0.8f, -0.2f, 0, v3(4.0f, 4.0f, 4.0f)));
-            break;
         default:
             draw_drone(s_drone, xform(v3(0, 0.6f + 2.0f * bob, 0), s_spin, 0.0f, 0.15f * sinf(s_time),
                                       v3(1.4f, 1.4f, 1.4f)), s_time * 20.0f);
@@ -118,7 +111,7 @@ static void menu_render(void) {
     hud_text_center(GAME_W / 2, 4, "ESR ARCADE", C_YELLOW, 2);
     hud_text_center(GAME_W / 2, 22, TAGLINES[s_sel], C_GRAY, 1);
 
-    const int y0 = 82, row_h = 12;
+    const int y0 = 92, row_h = 13;
     hud_shade(0, y0 - 3, GAME_W, ITEM_COUNT * row_h + 4, 120);
     for (int k = 0; k < ITEM_COUNT; ++k) {
         const int y = y0 + k * row_h;
@@ -132,7 +125,7 @@ static void menu_render(void) {
     }
 
     const bool two_p = !solo(ITEMS[s_sel]);
-    hud_text_center(GAME_W / 2, 148, two_p ? "<> MODE   BUTTON: PLAY" : "BUTTON: PLAY", C_GRAY, 1);
+    hud_text_center(GAME_W / 2, 146, two_p ? "<> MODE   BUTTON: PLAY" : "BUTTON: PLAY", C_GRAY, 1);
 }
 
 const GameDef GAME_DEF_MENU = {"MENU", false, menu_enter, menu_update, menu_render, nullptr};

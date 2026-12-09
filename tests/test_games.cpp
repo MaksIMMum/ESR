@@ -7,8 +7,6 @@
  *   - each 2-player game: the CPU beats an idle player, rematch resets the
  *     score, nothing scores on its own when nobody plays
  *   - drone: flying straight through the first gate counts it, respawn
- *   - reactor: walls and the locked door block, the key opens the door,
- *     shooting kills a robot, robots kill an idle player, the exit wins
  *   - a long random-input "fuzz" run of every game checking invariants
  *     (no ESR errors, scores in range, something rendered every frame)
  *   - multi-core rendering: 2 workers (stripes, halves; sequential and on two
@@ -227,16 +225,7 @@ static Workload fuzz_game(game_id_t id, bool vs_cpu, float seconds) {
         const game_status_t s = status();
         if (err != ESR_OK) { printf("  frame %d: %s\n", f, esr_result_string(err)); ++bad; }
         if (s.id != id) { printf("  frame %d: left the game\n", f); ++bad; break; }
-        if (id == GAME_REACTOR) {
-            if (s.score[0] < 0 || s.score[0] > 7 || s.score[1] < 0 || s.score[1] > 100) {
-                printf("  frame %d: kills %d / hp %d out of range\n", f, s.score[0], s.score[1]);
-                ++bad;
-            }
-            if (s.match_over != (s.winner >= 0) || (s.winner == 1 && s.score[1] != 0)) {
-                printf("  frame %d: end state %d / winner %d / hp %d\n", f, s.match_over, s.winner, s.score[1]);
-                ++bad;
-            }
-        } else if (id != GAME_DRONE) {
+        if (id != GAME_DRONE) {
             if (s.score[0] < 0 || s.score[1] < 0 || s.score[0] > win || s.score[1] > win) {
                 printf("  frame %d: score out of range %d-%d\n", f, s.score[0], s.score[1]);
                 ++bad;
@@ -261,87 +250,6 @@ static Workload fuzz_game(game_id_t id, bool vs_cpu, float seconds) {
     CHECK(bad == 0, "%s %s: %d invariant violations during the random run", games_name(id),
           vs_cpu ? "vs CPU" : "2P", bad);
     return w;
-}
-
-/* Reactor Run test hooks (games/reactor.cpp). */
-extern "C" void reactor_debug_get(float* x, float* z, float* yaw, int* ammo, bool* has_key, float* door);
-extern "C" void reactor_debug_teleport(float x, float z, float yaw);
-
-struct ReactorView {
-    float x, z, yaw, door;
-    int   ammo;
-    bool  key;
-};
-static ReactorView reactor_view() {
-    ReactorView v;
-    reactor_debug_get(&v.x, &v.z, &v.yaw, &v.ammo, &v.key, &v.door);
-    return v;
-}
-
-/** Cell (column, row) center of the 2 m grid. */
-static float cell(int c) { return (c + 0.5f) * 2.0f; }
-
-static void test_reactor() {
-    const float HALF_PI = 1.5707963f, PI_F = 3.1415927f;
-    games_start(GAME_REACTOR, false);
-    game_status_t s = status();
-    CHECK(s.id == GAME_REACTOR && s.score[1] == 100 && s.score[0] == 0 && !s.match_over,
-          "reactor starts with 100 HP, no kills");
-
-    // Walking forward moves; walking into a wall for a long time stays outside it.
-    const ReactorView v0 = reactor_view();
-    game_input_t fwd = {};
-    fwd.p[0].y = 1.0f;
-    run(fwd, 0.5f);
-    const ReactorView v1 = reactor_view();
-    CHECK(v1.z > v0.z + 0.5f, "left stick up walks forward (z %.2f -> %.2f)", v0.z, v1.z);
-    reactor_debug_teleport(cell(1), cell(1), PI_F); // start cell, facing the wall at row 0
-    run(fwd, 3.0f);
-    const ReactorView v2 = reactor_view();
-    CHECK(v2.z >= 2.0f + 0.3f, "wall stops the player (z %.2f)", v2.z);
-
-    // The yellow door (column 9, row 10) blocks without the key.
-    reactor_debug_teleport(cell(9), cell(9), 0.0f); // facing +z, towards the door
-    run(fwd, 3.0f);
-    ReactorView v = reactor_view();
-    CHECK(!v.key && v.z < 20.0f && v.door == 0.0f, "locked door blocks (z %.2f, door %.2f)", v.z, v.door);
-
-    // Pick up the key (column 9, row 4), then the door opens and lets us through.
-    reactor_debug_teleport(cell(9), cell(4), 0.0f);
-    run(IDLE, 0.1f);
-    CHECK(reactor_view().key, "standing on the keycard picks it up");
-    reactor_debug_teleport(cell(9), cell(9), 0.0f);
-    run(fwd, 4.0f);
-    v = reactor_view();
-    CHECK(v.door > 0.99f && v.z > 22.0f, "key opens the door and the player walks through (z %.2f)", v.z);
-
-    // Shooting: robot at column 11, row 9 seen from column 9, facing +x.
-    games_start(GAME_REACTOR, false);
-    reactor_debug_teleport(cell(9), cell(9), HALF_PI);
-    game_input_t fire = {};
-    fire.p[1].down = true;
-    const int ammo0 = reactor_view().ammo;
-    float t = run_until(fire, 3.0f, [](const game_status_t& st) { return st.score[0] >= 1; });
-    CHECK(t > 0.0f && status().score[0] == 1, "holding fire destroys the robot in front (%.1f s)", t);
-    CHECK(reactor_view().ammo < ammo0, "firing uses ammo");
-
-    // Robots shoot back: an idle player next to two robots eventually dies...
-    games_start(GAME_REACTOR, false);
-    reactor_debug_teleport(cell(10), cell(9), -HALF_PI); // next to the robot at (11, 9)
-    t = run_until(IDLE, 120.0f, [](const game_status_t& st) { return st.match_over; });
-    s = status();
-    CHECK(s.match_over && s.winner == 1 && s.score[1] == 0, "idle player dies (%.0f s, hp %d)", t, s.score[1]);
-    // ...and a button press after the end restarts the level.
-    run(IDLE, 1.2f);
-    tap(0);
-    s = status();
-    CHECK(!s.match_over && s.score[1] == 100 && s.score[0] == 0, "button restarts the level");
-
-    // Reaching the exit pad (column 10, row 13) wins.
-    reactor_debug_teleport(cell(10), cell(13) - 1.5f, 0.0f);
-    t = run_until(fwd, 3.0f, [](const game_status_t& st) { return st.match_over; });
-    s = status();
-    CHECK(s.match_over && s.winner == 0, "walking onto the exit pad wins (%.1f s)", t);
 }
 
 /** FNV-1a of the color buffer. */
@@ -373,7 +281,7 @@ static void test_multicore(const esr_config_t& cfg) {
         {"2 workers, auto split, 1 thread", 2, GAMES_SPLIT_AUTO, false},
     };
     const int NMODES = (int)(sizeof(modes) / sizeof(modes[0]));
-    const game_id_t games[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE, GAME_REACTOR};
+    const game_id_t games[] = {GAME_MENU, GAME_SUMO, GAME_TANKS, GAME_HOCKEY, GAME_DRONE};
     const int FRAMES = 240;
     static uint64_t ref[FRAMES];
     double ms[NMODES] = {};
@@ -442,14 +350,12 @@ int main(int argc, char** argv) {
     test_sumo_ring_out();
     test_hockey_own_goal();
     test_drone();
-    test_reactor();
     test_multicore(cfg);
 
     printf("random-input runs: %.0f s of game time per game/mode\n", (double)fuzz_seconds);
     const struct { game_id_t id; bool cpu; } runs[] = {
         {GAME_MENU, false},  {GAME_SUMO, true},    {GAME_SUMO, false}, {GAME_TANKS, true},
         {GAME_TANKS, false}, {GAME_HOCKEY, true}, {GAME_HOCKEY, false}, {GAME_DRONE, false},
-        {GAME_REACTOR, false},
     };
     printf("\n%-13s %-6s | %16s | %18s | %10s\n", "game", "mode", "triangles avg/max",
            "pixels avg/max", "draws max");
@@ -466,7 +372,7 @@ int main(int argc, char** argv) {
         }
         const Workload w = fuzz_game(r.id, r.cpu, fuzz_seconds);
         printf("%-13s %-6s | %7.0f / %6u | %8.0f / %7u | %10u\n", games_name(r.id),
-               (r.id == GAME_DRONE || r.id == GAME_REACTOR) ? "1P" : (r.cpu ? "vs CPU" : "2P"),
+               r.id == GAME_DRONE ? "1P" : (r.cpu ? "vs CPU" : "2P"),
                w.tris_sum / w.frames,
                w.tris_max, w.px_sum / w.frames, w.px_max, w.calls_max);
     }

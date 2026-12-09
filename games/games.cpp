@@ -10,7 +10,6 @@
 
 static const GameDef* const GAMES[GAME_COUNT] = {
     &GAME_DEF_MENU, &GAME_DEF_SUMO, &GAME_DEF_TANKS, &GAME_DEF_HOCKEY, &GAME_DEF_DRONE,
-    &GAME_DEF_REACTOR,
 };
 
 static game_id_t s_current = GAME_MENU;
