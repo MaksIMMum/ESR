@@ -21,3 +21,13 @@ live-feed зарендерених зображень. Наприклад, на 
 
 Бібліотека юзабельна як продукт, хай навіть і проста.
 Суперово, якщо інші команди потім зможуть продовжити вашу роботу.
+
+
+
+
+
+
+fix:
+use the esr.h only now.
+
+use scaling? Use the 160x160 resoltuion, but upsacle on the go while rending the screen
