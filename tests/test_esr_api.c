@@ -17,6 +17,7 @@
  *   9. Viewport.
  *  10. Validation: out-of-range indices, bad enums, bad stride, sticky errors.
  *  11. Matrix helpers with a perspective camera.
+ *  12. Global directional lighting (esr_set_light / esr_set_model) and fog.
  */
 #include <math.h>
 #include <stdio.h>
@@ -403,6 +404,100 @@ static void test_matrices(void) {
     CHECK(esr_get_error() == ESR_OK);
 }
 
+static void test_lighting(void) {
+    const esr_light_t sun = {{0.0f, 0.0f, 2.0f}, {0.5f, 0.5f, 0.5f}, {0.25f, 0.25f, 0.25f}};
+    const esr_light_t bad = {{0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    esr_fog_t fog;
+    esr_mat4_t model;
+
+    init_default();
+    set_solid_tri(0.0f, 1.0f, 1.0f, 1.0f); /* CCW, identity MVP: normal +Z */
+    esr_bind_vertex_buffer(g_tri, 3, sizeof(esr_vertex_t));
+    esr_set_depth_test(0);
+
+    /* Off by default: unlit color. */
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(px(W / 2, H / 2)[0] == 255);
+
+    /* Sun facing the triangle: ambient + diffuse = 0.75 (direction is normalized). */
+    esr_set_light(&sun);
+    CHECK(esr_get_error() == ESR_OK);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 191, 2));
+    CHECK(near_u8(px(W / 2, H / 2)[2], 191, 2));
+
+    /* The model matrix turns the face normal: +Z -> +X, sun along +Z -> ambient only. */
+    model = esr_mat4_rotate_y(1.5707963f);
+    esr_set_model(&model);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 64, 2));
+    model = esr_mat4_identity();
+    esr_set_model(&model);
+
+    /* CW front face flips the normal (seen from behind): ambient only. */
+    esr_set_front_face(ESR_FRONT_FACE_CW);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 64, 2));
+    esr_set_front_face(ESR_FRONT_FACE_CCW);
+
+    /* Invalid light is rejected and keeps the previous one. */
+    esr_set_light(&bad);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 191, 2));
+
+    /* NULL disables lighting. */
+    esr_set_light(NULL);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(px(W / 2, H / 2)[0] == 255);
+
+    /* Fog: identity MVP -> view distance w = 1. end <= 1 -> fully fogged. */
+    fog.start = 0.0f;
+    fog.end = 0.5f;
+    fog.color.x = 0.0f; fog.color.y = 0.0f; fog.color.z = 1.0f;
+    esr_set_fog(&fog);
+    CHECK(esr_get_error() == ESR_OK);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 0, 2));
+    CHECK(near_u8(px(W / 2, H / 2)[2], 255, 2));
+
+    /* Half way: start 0, end 2 -> 50 % blend. */
+    fog.end = 2.0f;
+    esr_set_fog(&fog);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(near_u8(px(W / 2, H / 2)[0], 128, 2));
+    CHECK(near_u8(px(W / 2, H / 2)[2], 255, 2));
+
+    /* Invalid range rejected; NULL disables fog. */
+    fog.end = fog.start;
+    esr_set_fog(&fog);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+    esr_set_fog(NULL);
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(px(W / 2, H / 2)[0] == 255);
+
+    esr_set_model(NULL);
+    CHECK(esr_get_error() == ESR_ERROR_INVALID_ARGUMENT);
+
+    /* Re-init resets lighting to off. */
+    esr_set_light(&sun);
+    init_default();
+    esr_bind_vertex_buffer(g_tri, 3, sizeof(esr_vertex_t));
+    CHECK(esr_draw_indexed(CCW_IDX, 3) > 0);
+    CHECK(px(W / 2, H / 2)[0] == 255);
+
+    /* Needs a context. */
+    esr_shutdown();
+    (void)esr_get_error();
+    esr_set_light(&sun);
+    CHECK(esr_get_error() == ESR_ERROR_NOT_INITIALIZED);
+    esr_set_fog(NULL);
+    CHECK(esr_get_error() == ESR_ERROR_NOT_INITIALIZED);
+    esr_set_model(&model);
+    CHECK(esr_get_error() == ESR_ERROR_NOT_INITIALIZED);
+    CHECK(esr_get_error() == ESR_OK);
+}
+
 int main(void) {
     test_lifecycle();
     test_clear();
@@ -415,6 +510,7 @@ int main(void) {
     test_viewport();
     test_validation();
     test_matrices();
+    test_lighting();
     esr_shutdown();
 
     printf("test_esr_api: %d checks, %d failures\n", g_checks, g_failures);

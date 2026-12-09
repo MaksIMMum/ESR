@@ -8,6 +8,10 @@
 
 #include "esr/esr_pipeline.hpp"
 #include "esr/esr_raster.hpp"
+#include "esr/esr_lighting.hpp"
+#include "models/car.h"
+#include "models/drone.h"
+#include "models/cube.h"
 
 #define W 160
 #define H 120
@@ -76,6 +80,102 @@ static void render_interp_scene(esr::InterpMode mode)
             rasterize_triangle(st[t], target, nullptr, DepthFunc::Less, PolygonMode::Fill,
                                floor_ps, &uni, mode);
         }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Global lighting test scene: car, drone and a prop on procedural      */
+/* terrain, all lit by one sun with distance fog towards the sky.       */
+/* ------------------------------------------------------------------ */
+
+static const int TERRAIN_N = 24;          // quads per side
+static const float TERRAIN_SIZE = 48.0f;  // world units per side
+static esr::Vertex3D g_terrain_verts[(TERRAIN_N + 1) * (TERRAIN_N + 1)];
+static uint16_t g_terrain_idx[TERRAIN_N * TERRAIN_N * 6];
+
+static esr::Mesh3D build_terrain()
+{
+    using namespace esr;
+    for (int j = 0; j <= TERRAIN_N; ++j) {
+        for (int i = 0; i <= TERRAIN_N; ++i) {
+            const float x = (i / (float)TERRAIN_N - 0.5f) * TERRAIN_SIZE;
+            const float z = (j / (float)TERRAIN_N - 0.5f) * TERRAIN_SIZE;
+            const float h = 0.6f * sinf(x * 0.45f) * cosf(z * 0.35f) + 0.25f * sinf(z * 0.9f + x * 0.2f);
+            const float t = (h + 0.85f) / 1.7f; // 0 = valley, 1 = ridge
+            g_terrain_verts[j * (TERRAIN_N + 1) + i] = {
+                {x, h - 0.7f, z}, {0.25f + 0.35f * t, 0.55f + 0.15f * t, 0.2f + 0.1f * t}};
+        }
+    }
+    int k = 0;
+    for (int j = 0; j < TERRAIN_N; ++j) {
+        for (int i = 0; i < TERRAIN_N; ++i) {
+            const uint16_t a = (uint16_t)(j * (TERRAIN_N + 1) + i);
+            const uint16_t b = (uint16_t)(a + 1);
+            const uint16_t c = (uint16_t)(a + TERRAIN_N + 1);
+            const uint16_t d = (uint16_t)(c + 1);
+            // Counter-clockwise seen from above (+Y), so face normals point up.
+            g_terrain_idx[k++] = a; g_terrain_idx[k++] = c; g_terrain_idx[k++] = b;
+            g_terrain_idx[k++] = b; g_terrain_idx[k++] = c; g_terrain_idx[k++] = d;
+        }
+    }
+    return esr::Mesh3D{g_terrain_verts, (uint32_t)((TERRAIN_N + 1) * (TERRAIN_N + 1)),
+                       g_terrain_idx, (uint32_t)k};
+}
+
+static void render_lighting_scene(esr::Vec3 sun_dir, bool lighting_on, bool fog_on)
+{
+    using namespace esr;
+    static uint16_t depth[H * W];
+    static const Vec3 SKY = {0.55f, 0.70f, 0.90f};
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            fb[y][x][0] = (uint8_t)(SKY.x * 255.0f);
+            fb[y][x][1] = (uint8_t)(SKY.y * 255.0f);
+            fb[y][x][2] = (uint8_t)(SKY.z * 255.0f);
+        }
+    }
+    Framebuffer target{&fb[0][0][0], W, H};
+    DepthBuffer db{depth, W, H};
+    clear_depth(db);
+
+    const Mat4 proj = mat4_perspective(deg_to_rad(60.0f), (float)W / (float)H, 0.1f, 40.0f);
+    const Mat4 view = mat4_look_at(vec3(0.0f, 1.6f, 4.5f), vec3(0.0f, 0.0f, 0.0f), vec3(0.0f, 1.0f, 0.0f));
+    const Mat4 view_proj = mat4_mul_mat4(proj, view);
+    const Viewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+
+    LightingState ls;
+    ls.lighting_enabled = lighting_on;
+    ls.light = make_directional_light(sun_dir, vec3(0.8f, 0.8f, 0.75f), vec3(0.25f, 0.25f, 0.3f));
+    ls.fog_enabled = fog_on;
+    ls.fog.start = 6.0f;
+    ls.fog.end = 24.0f;
+    ls.fog.color = SKY;
+
+    PipelineState st;
+    st.cull_mode = CullMode::Back;
+    st.interp_mode = InterpMode::Perspective;
+
+    static const Mesh3D terrain = build_terrain();
+    const struct { const Mesh3D* mesh; Mat4 model; WindingOrder winding; } objects[] = {
+        {&terrain, mat4_identity(), WindingOrder::CCW},
+        {&CAR_MESH,
+         mat4_mul_mat4(mat4_translate(vec3(-1.1f, -0.35f, 0.3f)), mat4_rotate_y(deg_to_rad(-35.0f))),
+         WindingOrder::CCW},
+        {&DRONE_MESH,
+         mat4_mul_mat4(mat4_translate(vec3(1.2f, 0.9f, -0.5f)),
+                       mat4_mul_mat4(mat4_rotate_y(deg_to_rad(25.0f)),
+                                     mat4_scale(vec3(0.7f, 0.7f, 0.7f)))),
+         WindingOrder::CCW},
+        {&CUBE_MESH,
+         mat4_mul_mat4(mat4_translate(vec3(0.6f, -0.3f, 1.4f)),
+                       mat4_mul_mat4(mat4_rotate_y(deg_to_rad(30.0f)),
+                                     mat4_scale(vec3(0.3f, 0.3f, 0.3f)))),
+         WindingOrder::CW},
+    };
+    for (const auto& o : objects) {
+        st.front_face = o.winding;
+        draw_mesh_lit(*o.mesh, o.model, mat4_mul_mat4(view_proj, o.model), ls, vp, target, &db, st);
     }
 }
 
@@ -229,6 +329,24 @@ int main(int argc, char **argv)
                "output/desktop/interp_perspective.ppm +append -scale 300% "
                "output/desktop/interp_modes.png") == 0) {
         printf("Side-by-side comparison (Flat | Screen-space | Perspective): output/desktop/interp_modes.png\n");
+    }
+
+    // 7. Global 3D lighting: one sun for every object + distance fog at the horizon.
+    printf("\nRendering global lighting scene (car, drone, prop, terrain)...\n");
+    const struct { Vec3 sun; bool light; bool fog; const char* path; } lit[3] = {
+        {vec3(-0.5f, 0.8f, 0.4f),  false, false, "output/desktop/lighting_off.ppm"},
+        {vec3(-0.5f, 0.8f, 0.4f),  true,  true,  "output/desktop/lighting_sun_left.ppm"},
+        {vec3( 0.7f, 0.5f, -0.3f), true,  true,  "output/desktop/lighting_sun_right.ppm"},
+    };
+    for (const auto& l : lit) {
+        render_lighting_scene(l.sun, l.light, l.fog);
+        save_ppm(l.path);
+        printf("  %s\n", l.path);
+    }
+    if (system("magick output/desktop/lighting_off.ppm output/desktop/lighting_sun_left.ppm "
+               "output/desktop/lighting_sun_right.ppm +append -scale 300% "
+               "output/desktop/lighting.png") == 0) {
+        printf("Side-by-side comparison (Unlit | Sun left | Sun right): output/desktop/lighting.png\n");
     }
 
     return 0;

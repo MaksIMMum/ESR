@@ -34,6 +34,12 @@
  *   esr_set_mvp(&mvp);                                   // built-in vertex path
  *   esr_bind_vertex_buffer(verts, n_verts, sizeof(esr_vertex_t));
  *   esr_draw_indexed(indices, n_indices);
+ *
+ * Global lighting (optional, built-in vertex path):
+ *
+ *   esr_light_t sun = { {-0.4f, 0.8f, 0.5f}, {0.85f, 0.85f, 0.8f}, {0.25f, 0.25f, 0.3f} };
+ *   esr_set_light(&sun);                                 // once per scene
+ *   esr_set_model(&model);                               // per object, with esr_set_mvp()
  */
 #ifndef ESR_H
 #define ESR_H
@@ -50,7 +56,7 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 #define ESR_VERSION_MAJOR 1
-#define ESR_VERSION_MINOR 0
+#define ESR_VERSION_MINOR 1
 #define ESR_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -185,7 +191,8 @@ typedef struct esr_config_t {
  * reset every piece of pipeline state to its default:
  *   viewport = full target, cull = NONE, front face = CCW, polygon = FILL,
  *   depth test = enabled if a depth buffer was given, depth func = LESS,
- *   interp = SCREEN_SPACE, no shaders, MVP = identity, no vertex buffer.
+ *   interp = SCREEN_SPACE, no shaders, MVP = identity, no vertex buffer,
+ *   lighting = off, fog = off, model = identity.
  * Buffers are not cleared. Returns ESR_OK or ESR_ERROR_INVALID_ARGUMENT.
  */
 esr_result_t esr_init(const esr_config_t* config);
@@ -238,6 +245,57 @@ void esr_bind_shaders(esr_vertex_shader_fn vs,
 
 /** Model-View-Projection matrix used by the built-in vertex path. Copied. */
 void esr_set_mvp(const esr_mat4_t* mvp);
+
+/* ------------------------------------------------------------------ */
+/* Global lighting & fog (built-in vertex path)                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The single global directional ("sun") light. With lighting enabled, every
+ * triangle drawn through the built-in vertex path gets a face normal
+ * N = normalize((p1 - p0) x (p2 - p0)), computed in world space from the
+ * matrix set with esr_set_model() and oriented by esr_set_front_face(), and its
+ * vertex colors are scaled by  ambient + diffuse * max(0, N . direction)
+ * (clamped to [0, 1]). Meshes need no stored normals.
+ * Custom vertex shaders (esr_bind_shaders with vs != NULL) are not affected.
+ */
+typedef struct esr_light_t {
+    esr_vec3_t direction; /* World space, from the surface TOWARDS the light; normalized internally */
+    esr_vec3_t diffuse;   /* RGB intensity of the direct light (e.g. {0.8, 0.8, 0.8})             */
+    esr_vec3_t ambient;   /* RGB intensity added to every face (e.g. {0.2, 0.2, 0.2})              */
+} esr_light_t;
+
+/**
+ * Linear distance fog: each vertex color is blended towards `color` by
+ * clamp((d - start) / (end - start), 0, 1), where d is the clip-space w (the
+ * view depth for esr_mat4_perspective()). Use the clear (sky) color and an
+ * `end` near the far plane so distant geometry fades out at the horizon.
+ */
+typedef struct esr_fog_t {
+    float      start; /* View distance where fog begins (>= 0)        */
+    float      end;   /* View distance of full fog (> start)          */
+    esr_vec3_t color; /* RGB fog color in [0, 1], normally the sky    */
+} esr_fog_t;
+
+/**
+ * Set and enable the global directional light (copied). NULL disables
+ * lighting. A zero-length or non-finite direction is rejected with
+ * ESR_ERROR_INVALID_ARGUMENT and leaves the state unchanged.
+ */
+void esr_set_light(const esr_light_t* light);
+
+/**
+ * Object -> world matrix of the following draws (copied), used for the face
+ * normals. Set it together with esr_set_mvp() for every object:
+ * mvp = proj * view * model. Default: identity.
+ */
+void esr_set_model(const esr_mat4_t* model);
+
+/**
+ * Set and enable distance fog (copied). NULL disables fog. Requires
+ * 0 <= start < end, otherwise ESR_ERROR_INVALID_ARGUMENT.
+ */
+void esr_set_fog(const esr_fog_t* fog);
 
 /* ------------------------------------------------------------------ */
 /* Draw calls                                                           */
