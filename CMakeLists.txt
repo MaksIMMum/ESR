@@ -146,6 +146,29 @@ if(ESR_BUILD_DESKTOP OR NOT DEFINED ENV{IDF_PATH})
     target_link_libraries(esr_c_api_example PRIVATE esr)
 
     # -------------------------------------------------------------
+    # ESR Arcade: mini-games built only on the public C API (esr.h)
+    # -------------------------------------------------------------
+    file(GLOB GAME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/games/*.cpp)
+    add_library(esr_games_lib STATIC ${GAME_SOURCES})
+    target_include_directories(esr_games_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/games)
+    target_compile_options(esr_games_lib PRIVATE -Wall -Wextra -O2)
+    target_link_libraries(esr_games_lib PUBLIC esr)
+
+    # Plays every game with scripted input, saves screenshots, checks for errors.
+    add_executable(esr_games_headless ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/games_headless.cpp)
+    target_compile_options(esr_games_headless PRIVATE -Wall -Wextra -O2)
+    target_link_libraries(esr_games_headless PRIVATE esr_games_lib)
+    # Gameplay assertions + random-input invariant run (20 s per game in CI).
+    add_executable(test_games ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_games.cpp)
+    target_compile_options(test_games PRIVATE -Wall -Wextra -O2)
+    target_link_libraries(test_games PRIVATE esr_games_lib)
+    add_test(NAME test_games COMMAND test_games 20)
+
+    add_test(NAME test_games_smoke
+             COMMAND esr_games_headless ${CMAKE_CURRENT_BINARY_DIR}/games_smoke 12
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+    # -------------------------------------------------------------
     # Benchmarks (not part of ctest: timings are machine dependent)
     # -------------------------------------------------------------
     add_executable(bench_esr_raster
@@ -168,6 +191,12 @@ if(ESR_BUILD_DESKTOP OR NOT DEFINED ENV{IDF_PATH})
         target_include_directories(esr_viewer PRIVATE ${SDL2_INCLUDE_DIRS})
         target_compile_options(esr_viewer PRIVATE -Wall -Wextra -O2)
         target_link_libraries(esr_viewer PRIVATE ${SDL2_LIBRARIES} m)
+
+        # Playable ESR Arcade window (keyboard or a gamepad with two sticks).
+        add_executable(esr_games ${CMAKE_CURRENT_SOURCE_DIR}/platform/desktop/games_sdl.cpp)
+        target_include_directories(esr_games PRIVATE ${SDL2_INCLUDE_DIRS})
+        target_compile_options(esr_games PRIVATE -Wall -Wextra -O2)
+        target_link_libraries(esr_games PRIVATE esr_games_lib ${SDL2_LIBRARIES})
     endif()
 
 else()

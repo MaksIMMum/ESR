@@ -58,3 +58,49 @@ C++ code uses `esr::LightingState` + `esr::draw_mesh_lit()` from
 `include/esr/esr_lighting.hpp` (see `main/main.cpp`, `ENABLE_LIGHTING` /
 `ENABLE_FOG`). The desktop runner renders a comparison scene to
 `output/desktop/lighting_*.ppm`.
+
+## ESR Arcade: mini-games (`games/`)
+
+Four small 3D games built only on the public `esr.h` API, made for the
+two-joystick ESP32-S3 board. Each game renders at 160x160, and the display
+driver upscales the frame to 240x240.
+
+| Game | Players | Controls |
+|---|---|---|
+| **Bumper Sumo**: push the rival car off a shrinking ring, best of 5 rounds | 2P / vs CPU | stick = drive, button = dash |
+| **Tank Duel**: shells bounce off walls twice, first to 5 hits | 2P / vs CPU | stick = drive + aim, button = fire |
+| **Hover Hockey**: air hockey, first to 5 goals | 2P / vs CPU | stick = mallet, button = power strike |
+| **Drone Gates**: race through 8 gates in a foggy forest | 1P | left = climb/turn, right = fly/strafe, R button = boost, L button = respawn |
+
+Player 1 uses the left stick and button, player 2 the right ones. In the menu,
+push a stick left or right to switch a game between **2P** and **VS CPU**.
+Hold **both buttons** for about 1 s to go back to the menu from any game.
+
+```bash
+# ESP32-S3
+pio run -e games -t upload -t monitor
+
+# Desktop: playable window (needs SDL2: sudo apt install libsdl2-dev)
+cmake -B build_desktop -DESR_BUILD_DESKTOP=ON && cmake --build build_desktop -j
+./build_desktop/esr_games          # P1: WASD + Space, P2: arrows + Enter, or a gamepad
+
+# Desktop: headless run of every game (CI smoke test), writes PPM screenshots
+./build_desktop/esr_games_headless output/desktop/games 20
+
+# Desktop: gameplay tests (CPU wins, scoring, gates, menu, random-input invariants)
+./build_desktop/test_games 60
+
+# ESP32-S3: on-device benchmark, prints real FPS per game over serial, then plays
+pio run -e games_bench -t upload -t monitor
+```
+
+On the ESP32 the display link sets a ceiling. A 240x240 RGB565 frame at the
+40 MHz SPI clock takes about 23 ms to send, so the panel tops out at about
+43 FPS. Rendering overlaps with that transfer.
+
+Layout: `games/game.h` is the platform interface: one input struct and
+`games_frame()`. `games/engine.*` is a small shared engine: mesh builder,
+camera, HUD text, particles. Each game lives in one file
+(`sumo.cpp`, `tanks.cpp`, `hockey.cpp`, `drone.cpp`), and `menu.cpp` is the
+game selection screen. To add a game, write a `GameDef` with
+enter/update/render functions and register it in `games/games.cpp`.
