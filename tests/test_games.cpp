@@ -1,0 +1,295 @@
+/**
+ * test_games.cpp - gameplay tests for ESR Arcade (games/).
+ *
+ * Drives the games through the public game.h interface with scripted input
+ * and checks the outcomes via games_status():
+ *   - menu navigation, starting games, the hold-both-buttons exit gesture
+ *   - each 2-player game: the CPU beats an idle player, rematch resets the
+ *     score, nothing scores on its own when nobody plays
+ *   - drone: flying straight through the first gate counts it, respawn
+ *   - a long random-input "fuzz" run of every game checking invariants
+ *     (no ESR errors, scores in range, something rendered every frame)
+ * Finally prints the per-frame rendering workload of every game.
+ *
+ *   ./test_games [fuzz_seconds_per_game]
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esr/esr.h"
+#include "game.h"
+
+static uint8_t  s_color[GAME_H][GAME_W][3];
+static uint16_t s_depth[GAME_H][GAME_W];
+
+static int s_checks = 0, s_failures = 0;
+
+#define CHECK(cond, ...)                                              \
+    do {                                                              \
+        ++s_checks;                                                   \
+        if (!(cond)) {                                                \
+            ++s_failures;                                             \
+            printf("  FAIL %s:%d: %s -- ", __FILE__, __LINE__, #cond); \
+            printf(__VA_ARGS__);                                      \
+            printf("\n");                                             \
+        }                                                             \
+    } while (0)
+
+static const float DT = 1.0f / 30.0f;
+static const game_input_t IDLE = {};
+
+static game_status_t status() {
+    game_status_t s;
+    games_status(&s);
+    return s;
+}
+
+/** Run frames with a fixed input; stop early when pred(status) is true. */
+template <typename Pred>
+static float run_until(const game_input_t& in, float max_seconds, Pred pred) {
+    float t = 0.0f;
+    while (t < max_seconds) {
+        games_frame(&in, DT);
+        t += DT;
+        if (esr_get_error() != ESR_OK) return -1.0f;
+        if (pred(status())) return t;
+    }
+    return t;
+}
+
+static void run(const game_input_t& in, float seconds) {
+    run_until(in, seconds, [](const game_status_t&) { return false; });
+}
+
+static void tap(int player) {
+    game_input_t in = {};
+    in.p[player].down = true;
+    games_frame(&in, DT);
+    games_frame(&IDLE, DT);
+}
+
+/* ------------------------------------------------------------------ */
+
+static void test_menu() {
+    printf("menu\n");
+    CHECK(games_current() == GAME_MENU, "starts in the menu");
+    run(IDLE, 0.5f);
+    tap(0); // first entry = Bumper Sumo
+    CHECK(games_current() == GAME_SUMO, "button starts the selected game (got %d)", games_current());
+
+    game_input_t both = {};
+    both.p[0].down = both.p[1].down = true;
+    run(both, 0.6f);
+    CHECK(games_current() == GAME_SUMO, "short press of both buttons must not exit");
+    run(IDLE, 0.1f);
+    run(both, 1.5f);
+    CHECK(games_current() == GAME_MENU, "holding both buttons returns to the menu");
+    run(IDLE, 0.5f);
+
+    // Down three times -> Drone Gates (4th entry), using the right stick.
+    for (int k = 0; k < 3; ++k) {
+        game_input_t down = {};
+        down.p[1].y = -1.0f;
+        run(down, 0.1f);
+        run(IDLE, 0.1f);
+    }
+    tap(1);
+    CHECK(games_current() == GAME_DRONE, "stick down x3 + button opens Drone Gates (got %d)",
+          games_current());
+}
+
+static void test_vs_cpu(game_id_t id, int win_score, float max_seconds) {
+    printf("%s vs CPU\n", games_name(id));
+    games_start(id, true);
+    const float t = run_until(IDLE, max_seconds, [](const game_status_t& s) { return s.match_over; });
+    const game_status_t s = status();
+    CHECK(t > 0.0f && s.match_over, "CPU finishes a match against an idle player within %.0f s",
+          (double)max_seconds);
+    CHECK(s.winner == 1, "the CPU wins (winner=%d, score %d-%d)", s.winner, s.score[0], s.score[1]);
+    CHECK(s.score[1] == win_score, "CPU score is %d (got %d)", win_score, s.score[1]);
+    printf("  CPU won %d-%d after %.1f s\n", s.score[1], s.score[0], (double)t);
+
+    tap(0); // rematch
+    const game_status_t r = status();
+    CHECK(!r.match_over && r.score[0] == 0 && r.score[1] == 0, "button starts a rematch at 0-0");
+}
+
+static void test_idle_no_score(game_id_t id) {
+    printf("%s 2P, nobody touches anything\n", games_name(id));
+    games_start(id, false);
+    run(IDLE, 30.0f);
+    const game_status_t s = status();
+    CHECK(s.score[0] == 0 && s.score[1] == 0 && !s.match_over, "no points scored (%d-%d)",
+          s.score[0], s.score[1]);
+}
+
+static void test_sumo_ring_out() {
+    printf("BUMPER SUMO: driving off the ring loses the round\n");
+    games_start(GAME_SUMO, false);
+    game_input_t in = {};
+    in.p[0].x = -1.0f; // P1 drives left, away from P2, straight into the water
+    const float t = run_until(in, 12.0f, [](const game_status_t& s) { return s.score[1] > 0; });
+    CHECK(status().score[1] == 1 && status().score[0] == 0, "P2 gets the round (t=%.1f)", (double)t);
+}
+
+static void test_hockey_own_goal() {
+    printf("HOVER HOCKEY: puck pushed into P2's goal scores for P1\n");
+    games_start(GAME_HOCKEY, false);
+    run(IDLE, 3.2f); // countdown; the opening puck drifts slowly
+    // P1 sweeps across its half towards the centre, P2 parks its mallet at the top.
+    game_input_t in = {};
+    float best = 0.0f;
+    for (int i = 0; i < 30 * 40 && status().score[0] == 0; ++i) {
+        const float t = (float)i * DT;
+        in.p[0].x = (fmodf(t, 2.0f) < 1.0f) ? 1.0f : -0.6f;
+        in.p[0].y = 0.8f * sinf(t * 2.3f);
+        in.p[1].y = 1.0f;
+        games_frame(&in, DT);
+        best = (float)status().score[0];
+    }
+    CHECK(best >= 1.0f, "P1 scores within 40 s of sweeping (score %d-%d)", status().score[0],
+          status().score[1]);
+}
+
+static void test_drone() {
+    printf("DRONE GATES\n");
+    games_start(GAME_DRONE, false);
+    run(IDLE, 3.2f); // countdown
+    CHECK(status().score[0] == 0, "no gate before flying");
+    game_input_t fwd = {};
+    fwd.p[1].y = 1.0f; // right stick forward
+    const float t = run_until(fwd, 6.0f, [](const game_status_t& s) { return s.score[0] >= 1; });
+    CHECK(status().score[0] == 1, "flying straight from the start passes gate 1 (t=%.1f)", (double)t);
+
+    // Keep flying straight: we leave the course, nothing else may count.
+    run(fwd, 4.0f);
+    CHECK(status().score[0] == 1, "missing gate 2 does not count it (got %d)", status().score[0]);
+
+    tap(0); // respawn in front of gate 2
+    run(IDLE, 0.5f);
+    const float t2 = run_until(fwd, 8.0f, [](const game_status_t& s) { return s.score[0] >= 2; });
+    CHECK(status().score[0] == 2, "after respawn, flying straight passes gate 2 (t=%.1f)", (double)t2);
+}
+
+/* ------------------------------------------------------------------ */
+
+struct Workload {
+    double tris_sum, px_sum, calls_sum;
+    uint32_t tris_max, px_max, calls_max;
+    int frames;
+};
+
+static uint32_t s_rng = 12345;
+static float frand() {
+    s_rng ^= s_rng << 13;
+    s_rng ^= s_rng >> 17;
+    s_rng ^= s_rng << 5;
+    return (float)(s_rng & 0xFFFF) / 65535.0f;
+}
+
+/** Random but "human-like" input: sticks hold a direction for a while. */
+static void random_input(game_input_t& in, float* hold) {
+    for (int k = 0; k < 2; ++k) {
+        hold[k] -= DT;
+        if (hold[k] <= 0.0f) {
+            hold[k] = 0.1f + frand() * 0.8f;
+            const float a = frand() * 6.2831853f, m = frand() < 0.2f ? 0.0f : 0.3f + 0.7f * frand();
+            in.p[k].x = cosf(a) * m;
+            in.p[k].y = sinf(a) * m;
+        }
+        in.p[k].down = frand() < 0.08f;
+    }
+}
+
+static Workload fuzz_game(game_id_t id, bool vs_cpu, float seconds) {
+    games_start(id, vs_cpu);
+    Workload w = {};
+    game_input_t in = {};
+    float hold[2] = {0, 0};
+    const int frames = (int)(seconds / DT);
+    const int win = (id == GAME_SUMO) ? 3 : 5;
+    int bad = 0;
+    for (int f = 0; f < frames && bad < 5; ++f) {
+        random_input(in, hold);
+        if (in.p[0].down && in.p[1].down) in.p[1].down = false; // don't trigger the exit gesture
+        // Random frame times too, including hiccups (clamped by games_frame).
+        games_frame(&in, DT * (0.5f + frand() * (frand() < 0.02f ? 6.0f : 1.0f)));
+        const esr_result_t err = esr_get_error();
+        const game_status_t s = status();
+        if (err != ESR_OK) { printf("  frame %d: %s\n", f, esr_result_string(err)); ++bad; }
+        if (s.id != id) { printf("  frame %d: left the game\n", f); ++bad; break; }
+        if (id != GAME_DRONE) {
+            if (s.score[0] < 0 || s.score[1] < 0 || s.score[0] > win || s.score[1] > win) {
+                printf("  frame %d: score out of range %d-%d\n", f, s.score[0], s.score[1]);
+                ++bad;
+            }
+            if (s.match_over && s.score[s.winner] != win) {
+                printf("  frame %d: winner %d has %d points\n", f, s.winner, s.score[s.winner]);
+                ++bad;
+            }
+        } else if (s.score[0] < 0 || s.score[0] > 8) {
+            printf("  frame %d: gate count %d\n", f, s.score[0]);
+            ++bad;
+        }
+        if (s.triangles == 0 || s.pixels == 0) { printf("  frame %d: nothing drawn\n", f); ++bad; }
+        w.tris_sum += s.triangles;
+        w.px_sum += s.pixels;
+        w.calls_sum += s.draw_calls;
+        if (s.triangles > w.tris_max) w.tris_max = s.triangles;
+        if (s.pixels > w.px_max) w.px_max = s.pixels;
+        if (s.draw_calls > w.calls_max) w.calls_max = s.draw_calls;
+        ++w.frames;
+    }
+    CHECK(bad == 0, "%s %s: %d invariant violations during the random run", games_name(id),
+          vs_cpu ? "vs CPU" : "2P", bad);
+    return w;
+}
+
+int main(int argc, char** argv) {
+    const float fuzz_seconds = (argc > 1) ? (float)atof(argv[1]) : 60.0f;
+    const esr_config_t cfg = {&s_color[0][0][0], &s_depth[0][0], GAME_W, GAME_H};
+    if (esr_init(&cfg) != ESR_OK || !games_init(&s_color[0][0][0])) {
+        printf("init failed\n");
+        return 1;
+    }
+
+    test_menu();
+    test_vs_cpu(GAME_SUMO, 3, 120.0f);
+    test_vs_cpu(GAME_TANKS, 5, 180.0f);
+    test_idle_no_score(GAME_SUMO);
+    test_idle_no_score(GAME_TANKS);
+    test_idle_no_score(GAME_HOCKEY);
+    test_sumo_ring_out();
+    test_hockey_own_goal();
+    test_drone();
+
+    printf("random-input runs: %.0f s of game time per game/mode\n", (double)fuzz_seconds);
+    const struct { game_id_t id; bool cpu; } runs[] = {
+        {GAME_MENU, false},  {GAME_SUMO, true},    {GAME_SUMO, false}, {GAME_TANKS, true},
+        {GAME_TANKS, false}, {GAME_HOCKEY, true}, {GAME_HOCKEY, false}, {GAME_DRONE, false},
+    };
+    printf("\n%-13s %-6s | %16s | %18s | %10s\n", "game", "mode", "triangles avg/max",
+           "pixels avg/max", "draws max");
+    for (const auto& r : runs) {
+        if (r.id == GAME_MENU) { // the menu reacts to buttons by leaving: only steer it
+            games_start(GAME_MENU, false);
+            game_input_t in = {};
+            for (int f = 0; f < 300; ++f) {
+                in.p[0].y = (f % 20 < 2) ? -1.0f : 0.0f;
+                games_frame(&in, DT);
+            }
+            CHECK(esr_get_error() == ESR_OK && games_current() == GAME_MENU, "menu stays put");
+            continue;
+        }
+        const Workload w = fuzz_game(r.id, r.cpu, fuzz_seconds);
+        printf("%-13s %-6s | %7.0f / %6u | %8.0f / %7u | %10u\n", games_name(r.id),
+               r.id == GAME_DRONE ? "1P" : (r.cpu ? "vs CPU" : "2P"), w.tris_sum / w.frames,
+               w.tris_max, w.px_sum / w.frames, w.px_max, w.calls_max);
+    }
+
+    esr_shutdown();
+    printf("\n%d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}

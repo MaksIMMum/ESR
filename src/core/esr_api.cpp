@@ -49,6 +49,27 @@ struct Context {
 
 Context g_ctx; // constant-initialized: no static-init guard, no heap
 
+/*
+ * Post-transform vertex cache for the built-in vertex path. Indexed meshes
+ * share most vertices between several triangles; the cache keeps the clip
+ * position (and world position for lighting) of recently used indices so each
+ * shared vertex is transformed about once per draw instead of once per
+ * triangle corner. Direct mapped, tagged with a per-draw generation, static
+ * (no heap): ESR_VCACHE_SIZE * ~56 bytes.
+ */
+#ifndef ESR_VCACHE_SIZE
+#define ESR_VCACHE_SIZE 64 // power of two
+#endif
+struct CachedVertex {
+    uint32_t       gen;   // draw generation that filled the entry (0 = empty)
+    uint32_t       index;
+    esr::Vec4      clip;  // mvp * position
+    esr::Vec3      world; // model * position (valid when lighting is on)
+    esr::Vec3      color;
+};
+CachedVertex g_vcache[ESR_VCACHE_SIZE];
+uint32_t     g_vcache_gen = 0;
+
 void set_error(esr_result_t err) {
     if (g_ctx.error == ESR_OK) { // keep the oldest unread error (glGetError semantics)
         g_ctx.error = err;
@@ -349,6 +370,75 @@ void esr_bind_vertex_buffer(const void* vertices, uint32_t vertex_count, uint32_
     g_ctx.stride = stride;
 }
 
+/**
+ * Built-in vertex path: vertex cache -> early cull (before lighting) ->
+ * lighting / fog on visible triangles only -> clip / viewport -> raster.
+ * Produces exactly the same pixels as transforming every triangle corner
+ * with esr::default_vertex_shader and lighting it first.
+ */
+static uint32_t draw_builtin(const uint16_t* indices, uint32_t usable, esr::DepthBuffer* db) {
+    const esr::PipelineState& st = g_ctx.state;
+    const esr::LightingState& lighting = g_ctx.lighting;
+    const bool lit = lighting.lighting_enabled || lighting.fog_enabled;
+
+    if (++g_vcache_gen == 0) { // wrapped: invalidate everything
+        memset(g_vcache, 0, sizeof(g_vcache));
+        g_vcache_gen = 1;
+    }
+    const uint32_t gen = g_vcache_gen;
+
+    uint32_t pixels = 0;
+    for (uint32_t i = 0; i < usable; i += 3) {
+        const CachedVertex* cv[3];
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t idx = indices[i + k];
+            CachedVertex& e = g_vcache[idx & (ESR_VCACHE_SIZE - 1)];
+            if (e.gen != gen || e.index != idx) {
+                const esr::Vertex3D v = load_builtin_vertex(idx);
+                e.gen = gen;
+                e.index = idx;
+                e.clip = esr::transform_mvp(v, g_ctx.mvp).position;
+                e.color = v.color;
+                if (lighting.lighting_enabled) e.world = esr::model_transform_point(g_ctx.model, v.position);
+            }
+            cv[k] = &e;
+        }
+
+        esr::ClipTriangle tri;
+        for (int k = 0; k < 3; ++k) {
+            tri.v[k].position = cv[k]->clip;
+            tri.v[k].color = cv[k]->color;
+        }
+        // Back faces / degenerate triangles: skip before paying for lighting.
+        if (esr::clip_triangle_early_reject(tri, g_ctx.viewport, st.cull_mode, st.front_face)) continue;
+
+        if (lit) {
+            const esr::Vec3 world[3] = {cv[0]->world, cv[1]->world, cv[2]->world};
+            const float w[3] = {cv[0]->clip.w, cv[1]->clip.w, cv[2]->clip.w};
+            const esr::Vec3 col[3] = {cv[0]->color, cv[1]->color, cv[2]->color};
+            esr::Vec3 out[3];
+            esr::light_triangle_colors(world, w, col, lighting, st.front_face, out);
+            for (int k = 0; k < 3; ++k) tri.v[k].color = out[k];
+        }
+        for (int k = 0; k < 3; ++k) { // the built-in vertex shader's varyings = color
+            tri.v[k].varyings[0] = tri.v[k].color.x;
+            tri.v[k].varyings[1] = tri.v[k].color.y;
+            tri.v[k].varyings[2] = tri.v[k].color.z;
+            tri.v[k].varying_count = 3;
+        }
+
+        esr::ScreenTriangle tris[esr::ESR_MAX_CLIPPED_TRIANGLES];
+        const int n = esr::process_clip_triangle(tri, g_ctx.viewport, tris, st.cull_mode,
+                                                 st.front_face, st.interp_mode);
+        for (int t = 0; t < n; ++t) {
+            pixels += static_cast<uint32_t>(
+                esr::rasterize_triangle(tris[t], g_ctx.fb, db, st.depth_func, st.polygon_mode,
+                                        g_ctx.pixel_shader, g_ctx.uniforms, st.interp_mode));
+        }
+    }
+    return pixels;
+}
+
 uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
     if (!require_context()) return 0;
 
@@ -377,6 +467,7 @@ uint32_t esr_draw_indexed(const uint16_t* indices, uint32_t index_count) {
 
     const esr::PipelineState& st = g_ctx.state;
     esr::DepthBuffer* db = (g_ctx.depth_test && g_ctx.db.data) ? &g_ctx.db : nullptr;
+    if (builtin_vs) return draw_builtin(indices, usable, db);
     const esr::PixelShader ps = g_ctx.pixel_shader;
     const void* uniforms = g_ctx.uniforms;
     const bool lit = g_ctx.lighting.lighting_enabled || g_ctx.lighting.fog_enabled;

@@ -6,7 +6,7 @@ static inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-static inline Vec3 transform_point(const Mat4& m, Vec3 p) {
+Vec3 model_transform_point(const Mat4& m, Vec3 p) {
     // Affine transform (w = 1): column-major, element (row, col) = m[col * 4 + row].
     return Vec3{m.m[0] * p.x + m.m[4] * p.y + m.m[8]  * p.z + m.m[12],
                 m.m[1] * p.x + m.m[5] * p.y + m.m[9]  * p.z + m.m[13],
@@ -23,9 +23,9 @@ Vec3 face_normal(Vec3 p0, Vec3 p1, Vec3 p2) {
 }
 
 Vec3 world_face_normal(const Mat4& model, Vec3 p0, Vec3 p1, Vec3 p2, WindingOrder front_face) {
-    const Vec3 n = face_normal(transform_point(model, p0),
-                               transform_point(model, p1),
-                               transform_point(model, p2));
+    const Vec3 n = face_normal(model_transform_point(model, p0),
+                               model_transform_point(model, p1),
+                               model_transform_point(model, p2));
     return (front_face == WindingOrder::CW) ? vec3_scale(n, -1.0f) : n;
 }
 
@@ -45,37 +45,53 @@ float fog_factor(float view_distance, const FogParams& fog) {
     return clamp01((view_distance - fog.start) / range);
 }
 
-void light_triangle(const Vertex3D in[3],
-                    const Mat4& model,
-                    const Mat4& mvp,
-                    const LightingState& lighting,
-                    WindingOrder front_face,
-                    Vertex3D out[3]) {
-    out[0] = in[0];
-    out[1] = in[1];
-    out[2] = in[2];
+void light_triangle_colors(const Vec3 world[3],
+                           const float clip_w_in[3],
+                           const Vec3 color[3],
+                           const LightingState& lighting,
+                           WindingOrder front_face,
+                           Vec3 out_color[3]) {
+    for (int i = 0; i < 3; ++i) out_color[i] = color[i];
 
     if (lighting.lighting_enabled) {
-        const Vec3 n = world_face_normal(model, in[0].position, in[1].position, in[2].position,
-                                         front_face);
+        Vec3 n = face_normal(world[0], world[1], world[2]);
+        if (front_face == WindingOrder::CW) n = vec3_scale(n, -1.0f);
         const Vec3 k = lambert_intensity(n, lighting.light);
         for (int i = 0; i < 3; ++i) {
-            out[i].color = Vec3{clamp01(in[i].color.x * k.x),
-                                clamp01(in[i].color.y * k.y),
-                                clamp01(in[i].color.z * k.z)};
+            out_color[i] = Vec3{clamp01(color[i].x * k.x),
+                                clamp01(color[i].y * k.y),
+                                clamp01(color[i].z * k.z)};
         }
     }
 
     if (lighting.fog_enabled) {
         const Vec3 fc = lighting.fog.color;
         for (int i = 0; i < 3; ++i) {
-            const float f = fog_factor(clip_w(mvp, in[i].position), lighting.fog);
-            const Vec3 c = out[i].color;
-            out[i].color = Vec3{c.x + (fc.x - c.x) * f,
+            const float f = fog_factor(clip_w_in[i], lighting.fog);
+            const Vec3 c = out_color[i];
+            out_color[i] = Vec3{c.x + (fc.x - c.x) * f,
                                 c.y + (fc.y - c.y) * f,
                                 c.z + (fc.z - c.z) * f};
         }
     }
+}
+
+void light_triangle(const Vertex3D in[3],
+                    const Mat4& model,
+                    const Mat4& mvp,
+                    const LightingState& lighting,
+                    WindingOrder front_face,
+                    Vertex3D out[3]) {
+    Vec3 world[3], color[3], lit[3];
+    float w[3];
+    for (int i = 0; i < 3; ++i) {
+        out[i] = in[i];
+        world[i] = lighting.lighting_enabled ? model_transform_point(model, in[i].position) : in[i].position;
+        w[i] = clip_w(mvp, in[i].position);
+        color[i] = in[i].color;
+    }
+    light_triangle_colors(world, w, color, lighting, front_face, lit);
+    for (int i = 0; i < 3; ++i) out[i].color = lit[i];
 }
 
 } // namespace esr
