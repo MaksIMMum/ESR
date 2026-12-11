@@ -39,6 +39,7 @@ static adc_channel_t s_channels[AXIS_COUNT];
 static int   s_center[AXIS_COUNT]   = {2048, 2048, 2048, 2048};
 static float s_smoothed[AXIS_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
 static bool  s_initialized          = false;
+static int   s_rotation             = 0;    /* clockwise quarter turns, 0..3 */
 
 typedef struct {
     gpio_num_t pin;
@@ -223,6 +224,26 @@ esp_err_t joystick_init(void)
     return ESP_OK;
 }
 
+void joystick_set_rotation(int rotation)
+{
+    s_rotation = rotation & 3;
+    ESP_LOGI(TAG, "Stick rotation: %d deg", s_rotation * 90);
+}
+
+/* Map a stick vector from the board's (portrait) frame into the rotated screen
+ * frame. Both frames are +X right, +Y down. When the image is turned 90 deg
+ * clockwise (MADCTL MX|MV), screen-right is the board's "down" and screen-down
+ * is the board's "left": (x, y) -> (y, -x). */
+static void rotate_stick(float x, float y, float *out_x, float *out_y)
+{
+    switch (s_rotation) {
+    case 1:  *out_x =  y; *out_y = -x; break;
+    case 2:  *out_x = -x; *out_y = -y; break;
+    case 3:  *out_x = -y; *out_y =  x; break;
+    default: *out_x =  x; *out_y =  y; break;
+    }
+}
+
 void joystick_poll(joystick_state_t *out_state)
 {
     if (!out_state) return;
@@ -246,10 +267,8 @@ void joystick_poll(joystick_state_t *out_state)
     out_state->raw_rx = raw[AXIS_RX];
     out_state->raw_ry = raw[AXIS_RY];
 
-    out_state->lx = s_smoothed[AXIS_LX];
-    out_state->ly = s_smoothed[AXIS_LY];
-    out_state->rx = s_smoothed[AXIS_RX];
-    out_state->ry = s_smoothed[AXIS_RY];
+    rotate_stick(s_smoothed[AXIS_LX], s_smoothed[AXIS_LY], &out_state->lx, &out_state->ly);
+    rotate_stick(s_smoothed[AXIS_RX], s_smoothed[AXIS_RY], &out_state->rx, &out_state->ry);
 
     int64_t now_us = esp_timer_get_time();
     out_state->l_pressed = poll_button(&s_btn_l, now_us, &out_state->l_down);

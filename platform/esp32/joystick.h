@@ -46,6 +46,7 @@ extern "C" {
 
 
 typedef struct {
+    /* lx/ly/rx/ry are calibrated, normalized and rotated (joystick_set_rotation) */
     float lx;           /* Left stick X  in [-1.0f, +1.0f], 0.0f inside deadzone */
     float ly;           /* Left stick Y  in [-1.0f, +1.0f], 0.0f inside deadzone */
     float rx;           /* Right stick X in [-1.0f, +1.0f], 0.0f inside deadzone */
@@ -73,6 +74,16 @@ esp_err_t joystick_init(void);
  * Re-sample resting center positions for all 4 analog axes (keep sticks untouched).
  */
 void joystick_calibrate(void);
+
+/**
+ * Rotate both sticks' X/Y output to match a rotated screen (st7789_set_rotation()).
+ * `rotation` = clockwise quarter turns of the image (0..3), same value as the
+ * display. The sticks keep their own center calibration (raw ADC axes are not
+ * affected); only the calibrated, normalized lx/ly/rx/ry are rotated, so
+ * "push right" stays "right" on the screen.
+ * Frame: +X = right, +Y = down (screen coordinates), as joystick_poll() reports.
+ */
+void joystick_set_rotation(int rotation);
 
 /**
  * Poll both joysticks, apply deadzone + EMA smoothing + button debouncing,

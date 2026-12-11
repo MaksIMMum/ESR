@@ -65,6 +65,13 @@ Four small 3D games built only on the public `esr.h` API, made for the
 two-joystick ESP32-S3 board. Each game renders at 160x160, and the display
 driver upscales the frame to 240x240.
 
+The screen runs in landscape (320x240) with the frame centered, and the sticks
+are rotated to match. Set `GAME_ROTATION` in `main/games_main.cpp`: 0 =
+portrait, 1 = landscape (default), 2 = portrait upside down, 3 = landscape the
+other way. If the picture is upside down for how you hold the board, use 3.
+Keep the sticks untouched at power-on, because that's when their centers are
+calibrated.
+
 | Game | Players | Controls |
 |---|---|---|
 | **Bumper Sumo**: push the rival car off a shrinking ring, best of 5 rounds | 2P / vs CPU | stick = drive, button = dash |
@@ -93,10 +100,6 @@ cmake -B build_desktop -DESR_BUILD_DESKTOP=ON && cmake --build build_desktop -j
 # ESP32-S3: on-device benchmark, prints real FPS per game over serial, then plays
 pio run -e games_bench -t upload -t monitor
 ```
-
-On the ESP32 the display link sets a ceiling. A 240x240 RGB565 frame at the
-40 MHz SPI clock takes about 23 ms to send, so the panel tops out at about
-43 FPS. Rendering overlaps with that transfer.
 
 Layout: `games/game.h` is the platform interface: one input struct and
 `games_frame()`. `games/engine.*` is a small shared engine: mesh builder,

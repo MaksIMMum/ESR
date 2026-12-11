@@ -13,6 +13,19 @@
 static const char *TAG = "ST7789";
 
 static spi_device_handle_t s_spi = NULL;
+static int s_rotation = 0;
+
+// MADCTL bits: MY (row order), MX (column order), MV (row/column exchange).
+// The panel is a full 240x320 ST7789, so no RAM offsets are needed.
+#define MADCTL_MY 0x80
+#define MADCTL_MX 0x40
+#define MADCTL_MV 0x20
+static const uint8_t s_madctl[4] = {
+    0x00,                   // 0:   portrait
+    MADCTL_MX | MADCTL_MV,  // 90:  landscape
+    MADCTL_MX | MADCTL_MY,  // 180: portrait, upside down
+    MADCTL_MY | MADCTL_MV,  // 270: landscape, other way
+};
 
 // ---------------------------------------------------------------------------
 // Async frame presentation state
@@ -149,8 +162,8 @@ esp_err_t st7789_init(void)
 
     // 4. Attach ST7789 SPI Device
     spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 40 * 1000 * 1000, // 40 MHz SPI clock
-        .mode = 0,                          // SPI mode 0
+        .clock_speed_hz = ST7789_SPI_CLOCK_HZ,
+        .mode = 0, // SPI mode 0
         .spics_io_num = ST7789_PIN_CS,
         .queue_size = ST7789_QUEUE_SIZE,
     };
@@ -171,8 +184,9 @@ esp_err_t st7789_init(void)
     lcd_cmd(0x3A); // Interface Pixel Format: 16-bit/pixel (RGB565)
     lcd_byte(0x55);
 
+    s_rotation = 0;
     lcd_cmd(0x36); // Memory Data Access Control (MADCTL)
-    lcd_byte(0x00); // Default portrait RGB order
+    lcd_byte(s_madctl[0]); // Default portrait RGB order
 
     lcd_cmd(0x21); // Display Inversion ON (required on most ST7789 panels)
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -187,6 +201,24 @@ esp_err_t st7789_init(void)
     return ESP_OK;
 }
 
+void st7789_set_rotation(int rotation)
+{
+    rotation &= 3;
+    if (!s_spi) {
+        s_rotation = rotation;
+        return;
+    }
+    st7789_wait_idle(); // never change orientation under an in-flight frame
+    lcd_cmd(0x36);      // MADCTL
+    lcd_byte(s_madctl[rotation]);
+    s_rotation = rotation;
+    ESP_LOGI(TAG, "Rotation %d deg -> %dx%d", rotation * 90, st7789_width(), st7789_height());
+}
+
+int st7789_get_rotation(void) { return s_rotation; }
+int st7789_width(void)  { return (s_rotation & 1) ? ST7789_HEIGHT : ST7789_WIDTH; }
+int st7789_height(void) { return (s_rotation & 1) ? ST7789_WIDTH : ST7789_HEIGHT; }
+
 void st7789_fill_color(uint16_t rgb565)
 {
     if (!s_spi) return;
@@ -194,8 +226,10 @@ void st7789_fill_color(uint16_t rgb565)
     // Swap bytes for SPI big-endian transmission
     uint16_t color_be = (rgb565 >> 8) | (rgb565 << 8);
 
+    const int w = st7789_width();
+    const int h = st7789_height();
     const int chunk_lines = 16;
-    size_t chunk_pixels = ST7789_WIDTH * chunk_lines;
+    size_t chunk_pixels = (size_t)w * chunk_lines;
     uint16_t *buf = heap_caps_malloc(chunk_pixels * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!buf) {
         ESP_LOGE(TAG, "Failed to allocate DMA chunk buffer");
@@ -206,11 +240,12 @@ void st7789_fill_color(uint16_t rgb565)
         buf[i] = color_be;
     }
 
-    lcd_set_window(0, 0, ST7789_WIDTH - 1, ST7789_HEIGHT - 1);
+    st7789_wait_idle(); // don't move the window under an in-flight async frame
+    lcd_set_window(0, 0, w - 1, h - 1);
 
-    for (int y = 0; y < ST7789_HEIGHT; y += chunk_lines) {
-        int lines = (y + chunk_lines <= ST7789_HEIGHT) ? chunk_lines : (ST7789_HEIGHT - y);
-        lcd_data((const uint8_t *)buf, ST7789_WIDTH * lines * sizeof(uint16_t));
+    for (int y = 0; y < h; y += chunk_lines) {
+        int lines = (y + chunk_lines <= h) ? chunk_lines : (h - y);
+        lcd_data((const uint8_t *)buf, (size_t)w * lines * sizeof(uint16_t));
     }
 
     free(buf);
@@ -270,8 +305,18 @@ static bool ensure_front_buffers(size_t pixels)
         return false;
     }
     s_front_cap_px = pixels;
-    ESP_LOGI(TAG, "Async present: %d x %u-byte DMA front buffer(s) in internal SRAM (%s)",
-             s_front_count, (unsigned)bytes, s_front_count == 2 ? "ping-pong" : "single");
+    ESP_LOGI(TAG, "Async present: %d x %u-byte DMA front buffer(s) in internal SRAM (%s), SPI %d MHz",
+             s_front_count, (unsigned)bytes, s_front_count == 2 ? "ping-pong" : "single",
+             ST7789_SPI_CLOCK_HZ / 1000000);
+    if (s_front_count < 2) {
+        // Not an error: presenting still works, but the RGB565 conversion of the
+        // next frame can no longer overlap the DMA transfer of the current one.
+        ESP_LOGW(TAG, "Double buffering disabled: second %u-byte DMA buffer does not fit "
+                      "(largest free internal DMA block: %u bytes). Free internal SRAM or "
+                      "lower the output resolution to enable ping-pong.",
+                 (unsigned)bytes,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
     return true;
 }
 

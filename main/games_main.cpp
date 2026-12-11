@@ -5,7 +5,7 @@
  *
  * Renders every game at 160x160 through esr.h and upscales it to 240x240
  * (nearest neighbour, done inside the async SPI DMA present), centered on the
- * portrait panel. Left stick + button = player 1, right stick + button =
+ * panel. The panel is used in landscape (320x240) by default; see GAME_ROTATION. Left stick + button = player 1, right stick + button =
  * player 2 (the single-player drone game uses both sticks).
  * Hold both buttons for ~1 s to return to the menu.
  */
@@ -23,11 +23,21 @@
 #include "joystick.h"
 #include "st7789.h"
 
-// Panel placement of the upscaled frame (240x240, vertically centered).
+// Screen orientation, in clockwise quarter turns of the image:
+//   0 = portrait 240x320, 1 = landscape 320x240 (90 deg),
+//   2 = portrait upside down, 3 = landscape the other way (270 deg).
+// The joysticks are rotated by the same amount, so "push right" always moves
+// right on screen. If the picture is upside down for how you hold the board,
+// use 3 instead of 1.
+#ifndef GAME_ROTATION
+#define GAME_ROTATION 1
+#endif
+
+// Upscaled frame size; it is centered on the panel at startup (s_out_x/s_out_y).
 #define OUT_W 240
 #define OUT_H 240
-#define OUT_X 0
-#define OUT_Y ((320 - OUT_H) / 2)
+static int s_out_x = 0;
+static int s_out_y = 0;
 
 // The ADC reports +Y when a stick is pushed down (towards the player); the
 // games expect +Y = up. Flip here if your sticks are mounted differently.
@@ -63,11 +73,10 @@ static void read_input(game_input_t* in) {
     in->p[1].down = js.r_down;
 }
 
-/** Async: converts + scales into a DMA buffer and returns; the SPI transfer
- *  overlaps the next frame. Blocks only while the previous frame is still
- *  on the wire (240x240 RGB565 at 40 MHz SPI = ~23 ms -> ~43 FPS ceiling). */
+/** Async: converts + scales into a DMA buffer and returns;
+ */
 static void present(const uint8_t* fb) {
-    st7789_draw_rgb888_scaled(OUT_X, OUT_Y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
+    st7789_draw_rgb888_scaled(s_out_x, s_out_y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
 }
 
 #if GAMES_BENCHMARK
@@ -147,7 +156,7 @@ static void run_benchmark(const uint8_t* fb) {
                (double)(worst_us / 1000.0), (double)(present_us / 1000.0 / n), tris / n);
         if (esr_get_error() != ESR_OK) printf("  (ESR error during %s)\n", games_name(id));
     }
-    printf("present ms ~= time blocked on the SPI link; FPS is capped near 1000/23 ms.\n\n");
+    printf("present ms ~= time blocked on the SPI link (%d MHz).\n\n", ST7789_SPI_CLOCK_HZ / 1000000);
     games_start(GAME_MENU, false);
 }
 #endif
@@ -166,8 +175,16 @@ extern "C" void app_main(void) {
 static void game_task(void*) {
 
     if (st7789_init() != ESP_OK) printf("WARNING: ST7789 init failed\n");
-    st7789_fill_color(0x0000);
+    st7789_set_rotation(GAME_ROTATION);
+    // Center the frame on the panel in the chosen orientation
+    // (landscape 320x240: x = 40, y = 0; portrait 240x320: x = 0, y = 40).
+    s_out_x = (st7789_width() - OUT_W) / 2;
+    s_out_y = (st7789_height() - OUT_H) / 2;
+    st7789_fill_color(0x0000); // clear the side bars once; frames only cover the center
+
+    // Keep the sticks untouched at power-on: their resting centers are sampled here.
     if (joystick_init() != ESP_OK) printf("WARNING: joystick init failed (check wiring)\n");
+    joystick_set_rotation(GAME_ROTATION);
 
     // Color + depth buffers first, so they get the fast internal SRAM.
     const char *fb_where, *db_where;
@@ -177,8 +194,9 @@ static void game_task(void*) {
         printf("FATAL: out of memory for %dx%d buffers\n", GAME_W, GAME_H);
         vTaskDelete(NULL);
     }
-    printf("Render %dx%d -> %dx%d | color: %s, depth: %s\n", GAME_W, GAME_H, OUT_W, OUT_H, fb_where,
-           db_where);
+    printf("Render %dx%d -> %dx%d at (%d,%d) on %dx%d panel, rotation %d deg | color: %s, depth: %s\n",
+           GAME_W, GAME_H, OUT_W, OUT_H, s_out_x, s_out_y, st7789_width(), st7789_height(),
+           GAME_ROTATION * 90, fb_where, db_where);
 
     const esr_config_t cfg = {fb, db, GAME_W, GAME_H};
     if (esr_init(&cfg) != ESR_OK || !games_init(fb)) {
