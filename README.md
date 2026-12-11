@@ -95,8 +95,9 @@ pio run -e games_bench -t upload -t monitor
 ```
 
 On the ESP32 the display link sets a ceiling. A 240x240 RGB565 frame at the
-40 MHz SPI clock takes about 23 ms to send, so the panel tops out at about
-43 FPS. Rendering overlaps with that transfer.
+80 MHz SPI clock (`ST7789_SPI_CLOCK_HZ`) takes about 11.5 ms to send, so the
+panel tops out at about 85 FPS. Rendering overlaps with that transfer. If your
+panel shows noise at 80 MHz, build with `-DST7789_SPI_CLOCK_HZ=60000000`.
 
 Layout: `games/game.h` is the platform interface: one input struct and
 `games_frame()`. `games/engine.*` is a small shared engine: mesh builder,

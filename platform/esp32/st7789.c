@@ -149,8 +149,8 @@ esp_err_t st7789_init(void)
 
     // 4. Attach ST7789 SPI Device
     spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 40 * 1000 * 1000, // 40 MHz SPI clock
-        .mode = 0,                          // SPI mode 0
+        .clock_speed_hz = ST7789_SPI_CLOCK_HZ,
+        .mode = 0, // SPI mode 0
         .spics_io_num = ST7789_PIN_CS,
         .queue_size = ST7789_QUEUE_SIZE,
     };
@@ -270,8 +270,18 @@ static bool ensure_front_buffers(size_t pixels)
         return false;
     }
     s_front_cap_px = pixels;
-    ESP_LOGI(TAG, "Async present: %d x %u-byte DMA front buffer(s) in internal SRAM (%s)",
-             s_front_count, (unsigned)bytes, s_front_count == 2 ? "ping-pong" : "single");
+    ESP_LOGI(TAG, "Async present: %d x %u-byte DMA front buffer(s) in internal SRAM (%s), SPI %d MHz",
+             s_front_count, (unsigned)bytes, s_front_count == 2 ? "ping-pong" : "single",
+             ST7789_SPI_CLOCK_HZ / 1000000);
+    if (s_front_count < 2) {
+        // Not an error: presenting still works, but the RGB565 conversion of the
+        // next frame can no longer overlap the DMA transfer of the current one.
+        ESP_LOGW(TAG, "Double buffering disabled: second %u-byte DMA buffer does not fit "
+                      "(largest free internal DMA block: %u bytes). Free internal SRAM or "
+                      "lower the output resolution to enable ping-pong.",
+                 (unsigned)bytes,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
     return true;
 }
 

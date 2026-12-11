@@ -65,7 +65,7 @@ static void read_input(game_input_t* in) {
 
 /** Async: converts + scales into a DMA buffer and returns; the SPI transfer
  *  overlaps the next frame. Blocks only while the previous frame is still
- *  on the wire (240x240 RGB565 at 40 MHz SPI = ~23 ms -> ~43 FPS ceiling). */
+ *  on the wire (240x240 RGB565 at 80 MHz SPI = ~11.5 ms -> ~85 FPS ceiling). */
 static void present(const uint8_t* fb) {
     st7789_draw_rgb888_scaled(OUT_X, OUT_Y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
 }
@@ -147,7 +147,7 @@ static void run_benchmark(const uint8_t* fb) {
                (double)(worst_us / 1000.0), (double)(present_us / 1000.0 / n), tris / n);
         if (esr_get_error() != ESR_OK) printf("  (ESR error during %s)\n", games_name(id));
     }
-    printf("present ms ~= time blocked on the SPI link; FPS is capped near 1000/23 ms.\n\n");
+    printf("present ms ~= time blocked on the SPI link (%d MHz).\n\n", ST7789_SPI_CLOCK_HZ / 1000000);
     games_start(GAME_MENU, false);
 }
 #endif

@@ -13,6 +13,13 @@
 #define ST7789_PIN_DC   13
 #define ST7789_PIN_RST  14
 
+// SPI clock for the panel. 80 MHz halves the frame transfer time vs 40 MHz
+// (240x240 RGB565: ~11.5 ms instead of ~23 ms). If the image shows noise or
+// garbage on your panel/wiring, lower it (e.g. -DST7789_SPI_CLOCK_HZ=60000000).
+#ifndef ST7789_SPI_CLOCK_HZ
+#define ST7789_SPI_CLOCK_HZ (80 * 1000 * 1000)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
