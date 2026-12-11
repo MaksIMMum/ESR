@@ -65,6 +65,13 @@ Four small 3D games built only on the public `esr.h` API, made for the
 two-joystick ESP32-S3 board. Each game renders at 160x160, and the display
 driver upscales the frame to 240x240.
 
+The screen runs in landscape (320x240) with the frame centered, and the sticks
+are rotated to match. Set `GAME_ROTATION` in `main/games_main.cpp`: 0 =
+portrait, 1 = landscape (default), 2 = portrait upside down, 3 = landscape the
+other way. If the picture is upside down for how you hold the board, use 3.
+Keep the sticks untouched at power-on, because that's when their centers are
+calibrated.
+
 | Game | Players | Controls |
 |---|---|---|
 | **Bumper Sumo**: push the rival car off a shrinking ring, best of 5 rounds | 2P / vs CPU | stick = drive, button = dash |

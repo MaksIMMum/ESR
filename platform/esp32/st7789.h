@@ -30,7 +30,28 @@ extern "C" {
 esp_err_t st7789_init(void);
 
 /**
- * @brief Fill the entire 240x320 display with a single RGB565 color
+ * @brief Set the panel orientation with the controller's MADCTL register
+ *        (no CPU cost: the panel itself remaps the pixels).
+ *
+ * @param rotation Clockwise quarter turns of the image:
+ *                 0 = portrait 240x320 (default after st7789_init()),
+ *                 1 = landscape 320x240 (90 deg),
+ *                 2 = portrait upside down (180 deg),
+ *                 3 = landscape 320x240 (270 deg).
+ *        All x/y/w/h passed to the draw functions are in this rotated space.
+ *        Waits for any in-flight async frame first.
+ */
+void st7789_set_rotation(int rotation);
+
+/** @brief Current rotation (0..3), as set by st7789_set_rotation(). */
+int st7789_get_rotation(void);
+
+/** @brief Panel width/height in the current rotation (240x320 or 320x240). */
+int st7789_width(void);
+int st7789_height(void);
+
+/**
+ * @brief Fill the entire display (current rotation) with a single RGB565 color
  */
 void st7789_fill_color(uint16_t rgb565);
 
