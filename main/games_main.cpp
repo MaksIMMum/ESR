@@ -73,9 +73,8 @@ static void read_input(game_input_t* in) {
     in->p[1].down = js.r_down;
 }
 
-/** Async: converts + scales into a DMA buffer and returns; the SPI transfer
- *  overlaps the next frame. Blocks only while the previous frame is still
- *  on the wire (240x240 RGB565 at 80 MHz SPI = ~11.5 ms -> ~85 FPS ceiling). */
+/** Async: converts + scales into a DMA buffer and returns;
+ */
 static void present(const uint8_t* fb) {
     st7789_draw_rgb888_scaled(s_out_x, s_out_y, OUT_W, OUT_H, GAME_W, GAME_H, fb);
 }
